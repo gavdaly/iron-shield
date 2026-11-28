@@ -20,7 +20,7 @@ Acceptance: the GitHub CI workflow passes from a clean checkout.
 4. Reuse an HTTP client, cap concurrency, set per-probe deadlines, and prevent overlapping probes for one service. Jitter is deferred for the intended small deployment; see [ADR 0004](adr/0004-simple-probe-scheduling.md).
 5. Replace the current application-specific telemetry JSON with standard OTLP/HTTP metrics behind a bounded, newest-wins exporter queue. Remove raw URLs and request headers from telemetry.
 
-Tests: first result/unknown/stale, age-and-count trimming, no overlap, collector-down queue behavior and coalesced-update counter, and a local OTLP protobuf Collector contract are covered in the current worktree. Still needed: JSON5 migration, a deterministic local deadline test, and scheduling around a dozen services including the concurrency cap and queued checks.
+Tests: first result/unknown/stale, age-and-count trimming, no overlap, collector-down queue behavior and coalesced-update counter, a local OTLP protobuf Collector contract, a deterministic local deadline test, and scheduling around a dozen services including the concurrency cap and queued checks are covered in the current worktree. Still needed: JSON5 migration after stable IDs and separate probe targets are implemented.
 
 Acceptance: a local Collector receives OTLP metrics, while probing remains timely and memory-bounded when that Collector is offline.
 

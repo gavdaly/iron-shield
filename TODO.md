@@ -25,7 +25,7 @@ See the implementation roadmap for phase details and acceptance criteria.
 - [x] Schedule probes independently, default to a 15-minute interval, and
   prevent per-service overlap.
 - [x] Cover unknown/stale states and history age/count retention.
-- [ ] Test scheduling with about a dozen services, including the concurrency
+- [x] Test scheduling with about a dozen services, including the concurrency
   cap and eventual completion of queued checks. Jitter is not planned at this
   scale; see [the scheduling decision](docs/adr/0004-simple-probe-scheduling.md).
 - [x] Replace the legacy uptime JSON export with bounded, non-blocking
@@ -33,7 +33,7 @@ See the implementation roadmap for phase details and acceptance criteria.
   use the separate OTLP logs exporter. A cumulative counter tracks update
   signals coalesced or overwritten while exporting.
 - [ ] Add migration tests for stable IDs and separate probe targets.
-- [ ] Add a deterministic local test for the probe timeout and failure category.
+- [x] Test the probe timeout and failure categories with deterministic local cases.
 
 ## Then: launcher and live updates
 

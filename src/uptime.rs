@@ -1014,6 +1014,107 @@ mod tests {
         mock.abort();
     }
 
+    #[tokio::test]
+    async fn scheduling_limits_concurrency_and_finishes_queued_sites() {
+        use axum::{extract::Path, routing::head, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{mpsc, Semaphore};
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Semaphore::new(0));
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/{site}",
+            head({
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                let release = Arc::clone(&release);
+                move |Path(site): Path<String>| {
+                    let active = Arc::clone(&active);
+                    let peak = Arc::clone(&peak);
+                    let release = Arc::clone(&release);
+                    let started = started.clone();
+                    async move {
+                        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(count, Ordering::SeqCst);
+                        started.send(site).unwrap();
+                        release.acquire().await.unwrap().forget();
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let sites = (0..12)
+            .map(|i| crate::config::Site {
+                name: format!("site-{i}"),
+                url: format!("http://{address}/{i}"),
+                category: String::new(),
+                tags: vec![],
+                monitor_interval_secs: 900,
+                disabled: false,
+                uptime_percentage: 0.0,
+            })
+            .collect();
+        let state = Arc::new(UptimeState {
+            config: Arc::new(RwLock::new(Config {
+                sites,
+                ..Config::default()
+            })),
+            history: Arc::new(RwLock::new(HashMap::new())),
+            latest_results: RwLock::new(HashMap::new()),
+            config_file_path: std::path::PathBuf::new(),
+            shutdown_events: tokio::sync::broadcast::channel(1).0,
+            updates: tokio::sync::broadcast::channel(32).0,
+            shutdown_token: CancellationToken::new(),
+        });
+        let monitor = start_monitoring(&state);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..10 {
+            let site = tokio::time::timeout(Duration::from_secs(3), starts.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(seen.insert(site));
+        }
+        assert_eq!(active.load(Ordering::SeqCst), 10);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), starts.recv())
+                .await
+                .is_err()
+        );
+        release.add_permits(10);
+        for _ in 0..2 {
+            let site = tokio::time::timeout(Duration::from_secs(3), starts.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(seen.insert(site));
+        }
+        release.add_permits(2);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let snapshot = snapshot_current_histories(&state);
+                if snapshot.len() == 12
+                    && snapshot.iter().all(|site| site.status == UptimeStatus::Up)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(peak.load(Ordering::SeqCst), 10);
+        assert_eq!(seen.len(), 12);
+        state.shutdown_token.cancel();
+        monitor.await.unwrap();
+        server.abort();
+    }
+
     fn make_history(statuses: &[UptimeStatus]) -> VecDeque<HistoryEntry> {
         statuses
             .iter()
@@ -1305,19 +1406,6 @@ mod tests {
         server.abort();
     }
 
-    #[tokio::test]
-    async fn test_check_site_status_up() {
-        // This test requires a real server to test against
-        // For now, we can only test error conditions
-        let client = reqwest::Client::new();
-
-        // Test with a URL that should result in an error (nonexistent domain)
-        let result =
-            check_site_status(&client, "http://definitely-not-a-real-domain-12345.com").await;
-        assert_eq!(result.status, UptimeStatus::Down);
-        assert_eq!(result.response_time_ms, None);
-    }
-
     // Test the data structures
     #[test]
     fn test_uptime_history_serialization() {
@@ -1373,38 +1461,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_check_site_status_with_valid_url() {
-        // Test with a URL that should return success (HTTPbin is commonly used for testing)
+    async fn stalled_local_probe_times_out_with_timeout_category() {
+        use axum::{routing::head, Router};
+        let (started, received) = tokio::sync::oneshot::channel();
+        let started = Arc::new(std::sync::Mutex::new(Some(started)));
+        let app = Router::new().route(
+            "/",
+            head(move || {
+                let started = Arc::clone(&started);
+                async move {
+                    if let Some(sender) = started.lock().unwrap().take() {
+                        let _ = sender.send(());
+                    }
+                    std::future::pending::<()>().await;
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = reqwest::Client::new();
-        let result = check_site_status(&client, "https://httpbin.org/status/200").await;
-        // Note: This might fail if no internet connection, but it's a good test when available
-        // For now, we'll just check that it doesn't panic
-        assert!(matches!(
-            result.status,
-            UptimeStatus::Up | UptimeStatus::Down
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_check_site_status_down_non_2xx() {
-        // Test with a URL that returns a 500 Internal Server Error
-        let client = reqwest::Client::new();
-        let result = check_site_status(&client, "https://httpbin.org/status/500").await;
-        assert_eq!(result.status, UptimeStatus::Down);
-        assert_eq!(result.response_time_ms, None);
-    }
-
-    #[tokio::test]
-    async fn test_check_site_status_with_timeout() {
-        // Test with a URL that should timeout
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_millis(1)) // Very short timeout
-            .build()
+        let probe =
+            tokio::spawn(
+                async move { check_site_status(&client, &format!("http://{address}")).await },
+            );
+        tokio::time::timeout(Duration::from_secs(3), received)
+            .await
+            .unwrap()
             .unwrap();
-
-        // Use a URL that will likely timeout with 1ms timeout
-        let result = check_site_status(&client, "https://httpbin.org/delay/10").await;
+        let result = tokio::time::timeout(Duration::from_secs(12), probe)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(result.status, UptimeStatus::Down);
+        assert_eq!(result.failure, Some(ProbeFailure::Timeout));
+        assert_eq!(result.response_time_ms, None);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn invalid_probe_url_has_bounded_other_failure() {
+        let result = check_site_status(&reqwest::Client::new(), ":invalid").await;
+        assert_eq!(result.status, UptimeStatus::Down);
+        assert_eq!(result.failure, Some(ProbeFailure::Other));
     }
 
     #[test]
