@@ -46,6 +46,12 @@ async fn test_server_starts_and_serves_index() {
         clock: iron_shield::config::Clock::None,
         opentelemetry_endpoint: None,
         sites: vec![Site {
+            launcher_only: false,
+            section: String::new(),
+            pinned: false,
+            order: 0,
+            short_label: None,
+            aliases: vec![],
             id: "example".to_string(),
             name: "example.com".to_string(),
             url: "http://example.com".to_string(),

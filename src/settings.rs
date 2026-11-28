@@ -37,6 +37,7 @@ use url::Url;
 ///     opentelemetry_endpoint: None,
 ///     sites: vec![
 ///         SiteUpdate {
+/// #     id: "example".into(), probe_url: None, launcher_only: false, section: String::new(), pinned: false, order: 0, short_label: None, aliases: vec![],
 ///             name: "Example".to_string(),
 ///             url: "https://example.com".to_string(),
 ///             category: "Web".to_string(),
@@ -93,6 +94,7 @@ impl ConfigUpdate {
     ///     opentelemetry_endpoint: None,
     ///     sites: vec![
     ///         SiteUpdate {
+    /// #           id: "example".into(), probe_url: None, launcher_only: false, section: String::new(), pinned: false, order: 0, short_label: None, aliases: vec![],
     ///             name: "Example".to_string(),
     ///             url: "https://example.com".to_string(),
     ///             category: "Web".to_string(),
@@ -205,6 +207,7 @@ impl ConfigUpdate {
 /// use iron_shield::settings::SiteUpdate;
 ///
 /// let site_update = SiteUpdate {
+/// #     id: "example".into(), probe_url: None, launcher_only: false, section: String::new(), pinned: false, order: 0, short_label: None, aliases: vec![],
 ///     name: "Example Site".to_string(),
 ///     url: "https://example.com".to_string(),
 ///     category: "Web Services".to_string(),
@@ -228,6 +231,18 @@ pub struct SiteUpdate {
     /// Optional HTTP(S) probe target; defaults to the launch URL.
     #[serde(default)]
     pub probe_url: Option<String>,
+    #[serde(default)]
+    pub launcher_only: bool,
+    #[serde(default)]
+    pub section: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub order: i32,
+    #[serde(default)]
+    pub short_label: Option<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
     /// The category of the site for organizational purposes
     pub category: String,
     /// A vector of tags to associate with the site
@@ -317,6 +332,12 @@ pub async fn save_config(
                     name: site_update.name,
                     url: site_update.url,
                     probe_url: site_update.probe_url,
+                    launcher_only: site_update.launcher_only,
+                    section: site_update.section,
+                    pinned: site_update.pinned,
+                    order: site_update.order,
+                    short_label: site_update.short_label,
+                    aliases: site_update.aliases,
                     category: site_update.category,
                     tags: site_update.tags,
                     monitor_interval_secs: site_update.monitor_interval_secs,
@@ -335,7 +356,16 @@ pub async fn save_config(
         };
 
         // Write the updated configuration to the file
-        let config_json = json5::to_string(&new_config).map_err(|e| {
+        let serialized = if state
+            .config_file_path
+            .extension()
+            .is_some_and(|ext| ext == "toml")
+        {
+            toml::to_string_pretty(&new_config).map_err(|e| e.to_string())
+        } else {
+            json5::to_string(&new_config).map_err(|e| e.to_string())
+        };
+        let config_json = serialized.map_err(|e| {
             crate::error::IronShieldError::from(format!("Failed to serialize config: {e}"))
         })?;
 
@@ -380,6 +410,12 @@ mod tests {
             clock: "24hour".to_string(),
             opentelemetry_endpoint: None,
             sites: vec![SiteUpdate {
+                launcher_only: false,
+                section: String::new(),
+                pinned: false,
+                order: 0,
+                short_label: None,
+                aliases: vec![],
                 id: "Example".to_string(),
                 name: "Example".to_string(),
                 url: "https://example.com".to_string(),
@@ -425,6 +461,12 @@ mod tests {
             clock: "24hour".to_string(),
             opentelemetry_endpoint: None,
             sites: vec![SiteUpdate {
+                launcher_only: false,
+                section: String::new(),
+                pinned: false,
+                order: 0,
+                short_label: None,
+                aliases: vec![],
                 id: String::new(),
                 name: String::new(),
                 url: "https://example.com".to_string(),
@@ -451,6 +493,12 @@ mod tests {
             clock: "24hour".to_string(),
             opentelemetry_endpoint: None,
             sites: vec![SiteUpdate {
+                launcher_only: false,
+                section: String::new(),
+                pinned: false,
+                order: 0,
+                short_label: None,
+                aliases: vec![],
                 id: "Example".to_string(),
                 name: "Example".to_string(),
                 url: "invalid-url".to_string(),
@@ -474,6 +522,12 @@ mod tests {
             clock: "24hour".to_string(),
             opentelemetry_endpoint: None,
             sites: vec![SiteUpdate {
+                launcher_only: false,
+                section: String::new(),
+                pinned: false,
+                order: 0,
+                short_label: None,
+                aliases: vec![],
                 id: "Example".to_string(),
                 name: "Example".to_string(),
                 url: "https://example.com".to_string(),
@@ -522,6 +576,12 @@ mod tests {
     #[test]
     fn test_site_update_creation() {
         let site_update = SiteUpdate {
+            launcher_only: false,
+            section: String::new(),
+            pinned: false,
+            order: 0,
+            short_label: None,
+            aliases: vec![],
             id: "Test Site".to_string(),
             name: "Test Site".to_string(),
             url: "https://test.com".to_string(),

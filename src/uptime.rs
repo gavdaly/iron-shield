@@ -236,7 +236,12 @@ pub fn snapshot_current_histories(state: &UptimeState) -> Vec<UptimeHistory> {
         return Vec::new();
     };
     latest_results.retain(|name, _| config_guard.sites.iter().any(|site| site.id == *name));
-    history_guard.retain(|id, _| config_guard.sites.iter().any(|site| site.id == *id));
+    history_guard.retain(|id, _| {
+        config_guard
+            .sites
+            .iter()
+            .any(|site| site.id == *id && !site.launcher_only)
+    });
     history_guard
         .iter_mut()
         .map(|(site_name, history)| {
@@ -308,7 +313,10 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
             let sites_to_initialize = config_guard.sites.clone();
             drop(config_guard); // Release the read lock immediately
 
-            for site in &sites_to_initialize {
+            for site in sites_to_initialize
+                .iter()
+                .filter(|site| !site.launcher_only)
+            {
                 if let Ok(mut history_guard) = history_map.write() {
                     history_guard
                         .entry(site.id.clone())
@@ -393,6 +401,10 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
 
                 let mut updates = Vec::new();
                 for site in &sites_snapshot {
+                    if site.launcher_only {
+                        last_check_times.remove(&site.id);
+                        continue;
+                    }
                     let site_history = history_guard
                         .entry(site.id.clone())
                         .or_insert_with(VecDeque::new);
@@ -422,7 +434,10 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
 
             let mut sites_due = Vec::new();
             for site in &sites_snapshot {
-                if site.disabled || in_flight.values().any(|name| name == &site.id) {
+                if site.launcher_only
+                    || site.disabled
+                    || in_flight.values().any(|name| name == &site.id)
+                {
                     continue;
                 }
 
@@ -513,7 +528,7 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
                     {
                         let Ok(config_guard) = config.read() else { return; };
                         if !config_guard.sites.iter().any(|site| {
-                            site.id == site_name && site.probe_target() == url && !site.disabled
+                            site.id == site_name && site.probe_target() == url && !site.disabled && !site.launcher_only
                         }) {
                             return;
                         }
@@ -585,12 +600,25 @@ pub async fn uptime_stream(
     // Convert the receiving end of the channel into a stream
     let initial = tokio_stream::once(snapshot);
     let uptime_stream = initial
-        .chain(
-            BroadcastStream::new(updates)
-                .map(move |item| item.unwrap_or_else(|_| snapshot_current_histories(&state))),
-        )
-        .map(|uptime_data| {
-            if let Ok(event) = axum::response::sse::Event::default().json_data(&uptime_data) {
+        .map(|data| ("snapshot", data))
+        .chain(BroadcastStream::new(updates).map(move |item| match item {
+            Ok(data) => {
+                let current = snapshot_current_histories(&state);
+                (
+                    "delta",
+                    current
+                        .into_iter()
+                        .filter(|entry| data.iter().any(|update| update.site_id == entry.site_id))
+                        .collect(),
+                )
+            }
+            Err(_) => ("snapshot", snapshot_current_histories(&state)),
+        }))
+        .map(|(kind, uptime_data)| {
+            if let Ok(event) = axum::response::sse::Event::default()
+                .event(kind)
+                .json_data(&uptime_data)
+            {
                 Ok(event)
             } else {
                 error!("Failed to serialize uptime data for SSE");
@@ -836,6 +864,12 @@ mod tests {
             response_time_ms: Some(1),
         };
         let site = crate::config::Site {
+            launcher_only: false,
+            section: String::new(),
+            pinned: false,
+            order: 0,
+            short_label: None,
+            aliases: vec![],
             id: "site".into(),
             name: "site".into(),
             url: "http://localhost".into(),
@@ -945,6 +979,12 @@ mod tests {
         let state = Arc::new(UptimeState {
             config: Arc::new(RwLock::new(Config {
                 sites: vec![crate::config::Site {
+                    launcher_only: false,
+                    section: String::new(),
+                    pinned: false,
+                    order: 0,
+                    short_label: None,
+                    aliases: vec![],
                     id: "local".into(),
                     name: "local".into(),
                     url: format!("http://{address}"),
@@ -964,6 +1004,13 @@ mod tests {
             updates: tokio::sync::broadcast::channel(32).0,
             shutdown_token: CancellationToken::new(),
         });
+        {
+            let mut config = state.config.write().unwrap();
+            let mut launcher = config.sites[0].clone();
+            launcher.id = "launcher".into();
+            launcher.launcher_only = true;
+            config.sites.push(launcher);
+        }
         let monitor = start_monitoring(&state);
         tokio::time::timeout(Duration::from_secs(3), async {
             while count.load(Ordering::SeqCst) < 1
@@ -986,10 +1033,30 @@ mod tests {
         let event = String::from_utf8(frame.to_vec()).unwrap();
         assert!(event.contains("\"site_id\":\"local\""));
         assert!(event.contains("\"status\":\"up\""));
+        assert!(event.contains("event: snapshot"));
+        for _ in 0..40 {
+            state
+                .updates
+                .send(snapshot_current_histories(&state))
+                .unwrap();
+        }
+        let recovered = tokio::time::timeout(Duration::from_secs(1), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        let recovered = String::from_utf8(recovered.to_vec()).unwrap();
+        assert!(recovered.contains("event: snapshot"));
+        assert!(recovered.contains("\"site_id\":\"local\""));
         let second = uptime_stream(State(Arc::clone(&state))).await;
         drop((body, second));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(snapshot_current_histories(&state)
+            .iter()
+            .all(|entry| entry.site_id != "launcher"));
         // Start a slow check after the first fast one, so it is still running
         // when the fast service is due again.
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -999,6 +1066,12 @@ mod tests {
             .unwrap()
             .sites
             .push(crate::config::Site {
+                launcher_only: false,
+                section: String::new(),
+                pinned: false,
+                order: 0,
+                short_label: None,
+                aliases: vec![],
                 id: "slow".into(),
                 name: "slow".into(),
                 url: format!("http://{address}/slow"),
@@ -1050,6 +1123,12 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let site =
             |id: &str, url: &str, probe_url: Option<String>, disabled: bool| crate::config::Site {
+                launcher_only: false,
+                section: String::new(),
+                pinned: false,
+                order: 0,
+                short_label: None,
+                aliases: vec![],
                 id: id.into(),
                 name: id.into(),
                 url: url.into(),
@@ -1191,6 +1270,12 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let sites = (0..12)
             .map(|i| crate::config::Site {
+                launcher_only: false,
+                section: String::new(),
+                pinned: false,
+                order: 0,
+                short_label: None,
+                aliases: vec![],
                 id: format!("site-{i}"),
                 name: format!("site-{i}"),
                 url: format!("http://{address}/{i}"),
