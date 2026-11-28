@@ -264,12 +264,33 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
 
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         let mut last_check_times: HashMap<String, Instant> = HashMap::new();
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut in_flight = HashMap::new();
 
         loop {
             tokio::select! {
                 () = shutdown_token_for_task.cancelled() => {
                     info!("Stopping uptime monitoring service due to shutdown signal");
                     break;
+                }
+                Some(result) = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                    let id = match result {
+                        Ok((id, ())) => id,
+                        Err(err) => {
+                            warn!("Uptime check task failed: {err}");
+                            err.id()
+                        }
+                    };
+                    in_flight.remove(&id);
+                    if let Some((endpoint, dashboard_name)) = telemetry_destination(&telemetry_state) {
+                        let state_for_snapshot = Arc::clone(&telemetry_state);
+                        tokio::spawn(async move {
+                            if let Err(err) = telemetry::send_uptime_snapshot(state_for_snapshot, dashboard_name, endpoint).await {
+                                warn!("Failed to send telemetry snapshot after uptime check: {err}");
+                            }
+                        });
+                    }
+                    continue;
                 }
                 _ = ticker.tick() => {}
             }
@@ -329,7 +350,7 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
 
             let mut sites_due = Vec::new();
             for site in &sites_snapshot {
-                if site.disabled {
+                if site.disabled || in_flight.values().any(|name| name == &site.name) {
                     continue;
                 }
 
@@ -390,16 +411,17 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
 
             let _ = tx.send(loading_updates);
 
-            let mut tasks = Vec::new();
             for site in sites_due {
                 let client = client.clone();
                 let url = site.url.clone();
                 let tx = tx.clone();
                 let history_map = history_map.clone();
+                let config = config.clone();
                 let site_name = site.name.clone();
                 let semaphore = semaphore.clone();
 
-                let task = tokio::spawn(async move {
+                let task_name = site_name.clone();
+                let task = tasks.spawn(async move {
                     let Ok(_permit) = semaphore.acquire().await else {
                         return;
                     };
@@ -409,6 +431,13 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
                         status,
                         response_time_ms,
                     } = check_site_status(&client, &url).await;
+                    if !config.read().is_ok_and(|config| {
+                        config.sites.iter().any(|site| {
+                            site.name == site_name && site.url == url && !site.disabled
+                        })
+                    }) {
+                        return;
+                    }
                     debug!(
                         "Uptime check completed for site: {site_name}, status: {status:?}, response_time_ms={response_time_ms:?}"
                     );
@@ -463,26 +492,7 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
                     }
                 });
 
-                tasks.push(task);
-            }
-
-            for task in tasks {
-                let _ = task.await;
-            }
-
-            if let Some((endpoint, dashboard_name)) = telemetry_destination(&telemetry_state) {
-                let state_for_snapshot = Arc::clone(&telemetry_state);
-                tokio::spawn(async move {
-                    if let Err(err) = telemetry::send_uptime_snapshot(
-                        state_for_snapshot,
-                        dashboard_name,
-                        endpoint,
-                    )
-                    .await
-                    {
-                        warn!("Failed to send telemetry snapshot after uptime cycle: {err}");
-                    }
-                });
+                in_flight.insert(task.id(), task_name);
             }
         }
     })
@@ -717,15 +727,29 @@ mod tests {
 
         let count = Arc::new(AtomicUsize::new(0));
         let probe_count = Arc::clone(&count);
-        let app = Router::new().route(
-            "/",
-            head(move || {
-                let probe_count = Arc::clone(&probe_count);
-                async move {
-                    probe_count.fetch_add(1, Ordering::SeqCst);
-                }
-            }),
-        );
+        let slow_active = Arc::new(AtomicUsize::new(0));
+        let slow_probe = Arc::clone(&slow_active);
+        let app = Router::new()
+            .route(
+                "/",
+                head(move || {
+                    let probe_count = Arc::clone(&probe_count);
+                    async move {
+                        probe_count.fetch_add(1, Ordering::SeqCst);
+                    }
+                }),
+            )
+            .route(
+                "/slow",
+                head(move || {
+                    let slow_probe = Arc::clone(&slow_probe);
+                    async move {
+                        slow_probe.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        slow_probe.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -774,13 +798,31 @@ mod tests {
         drop((body, second));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(count.load(Ordering::SeqCst), 1);
-        tokio::time::timeout(Duration::from_secs(7), async {
+        // Start a slow check after the first fast one, so it is still running
+        // when the fast service is due again.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        state
+            .config
+            .write()
+            .unwrap()
+            .sites
+            .push(crate::config::Site {
+                name: "slow".into(),
+                url: format!("http://{address}/slow"),
+                category: String::new(),
+                tags: vec![],
+                monitor_interval_secs: 11,
+                disabled: false,
+                uptime_percentage: 0.0,
+            });
+        tokio::time::timeout(Duration::from_secs(13), async {
             while count.load(Ordering::SeqCst) < 2 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
         .unwrap();
+        assert_eq!(slow_active.load(Ordering::SeqCst), 1);
         state.shutdown_token.cancel();
         monitor.await.unwrap();
         mock.abort();

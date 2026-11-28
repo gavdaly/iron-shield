@@ -12,9 +12,9 @@ use tracing::{debug, error, info};
 /// The application expects to find a file with this name in the root directory.
 pub const CONFIG_FILE: &str = "config.json5";
 /// Default number of seconds between uptime checks for a site.
-pub const DEFAULT_MONITOR_INTERVAL_SECS: u64 = 5;
+pub const DEFAULT_MONITOR_INTERVAL_SECS: u64 = 900;
 /// Minimum supported number of seconds between uptime checks.
-pub const MIN_MONITOR_INTERVAL_SECS: u64 = 5;
+pub const MIN_MONITOR_INTERVAL_SECS: u64 = 11;
 
 /// Returns the default interval used to monitor a site.
 #[must_use]
@@ -566,6 +566,7 @@ mod tests {
         assert_eq!(config.clock, Clock::None);
         assert_eq!(config.sites.len(), 1);
         assert_eq!(config.sites[0].category, "");
+        assert_eq!(config.sites[0].monitor_interval_secs, 900);
     }
 
     #[test]

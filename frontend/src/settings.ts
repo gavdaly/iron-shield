@@ -20,8 +20,8 @@ type NotificationVariant = "success" | "error";
 
 const BORDER_DEFAULT = "var(--color-border)";
 const BORDER_ERROR = "var(--color-error)";
-const DEFAULT_MONITOR_INTERVAL_SECS = 5; // Keep in sync with backend defaults.
-const MIN_MONITOR_INTERVAL_SECS = 5;
+const DEFAULT_MONITOR_INTERVAL_SECS = 900; // Keep in sync with backend defaults.
+const MIN_MONITOR_INTERVAL_SECS = 11;
 
 let configData: ConfigData | null = null;
 let modalElement: HTMLElement | null = null;
