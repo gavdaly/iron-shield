@@ -7,10 +7,7 @@ use std::convert::Infallible;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
-use tokio_stream::{
-    wrappers::{BroadcastStream, UnboundedReceiverStream},
-    StreamExt,
-};
+use tokio_stream::{wrappers::BroadcastStream, StreamExt};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -163,12 +160,14 @@ struct SiteCheckResult {
 /// }));
 /// let history = Arc::new(RwLock::new(HashMap::new()));
 /// let (shutdown_events, _) = broadcast::channel(1);
+/// let (updates, _) = broadcast::channel(32);
 /// let shutdown_token = CancellationToken::new();
 /// let uptime_state = UptimeState {
 ///     config,
 ///     history,
 ///     config_file_path: PathBuf::from("config.json5"),
 ///     shutdown_events,
+///     updates,
 ///     shutdown_token,
 /// };
 /// ```
@@ -181,6 +180,8 @@ pub struct UptimeState {
     pub config_file_path: std::path::PathBuf,
     /// Broadcast channel used to notify connected SSE clients about shutdowns
     pub shutdown_events: tokio::sync::broadcast::Sender<String>,
+    /// Bounded broadcast of monitoring updates to connected clients.
+    pub updates: tokio::sync::broadcast::Sender<Vec<UptimeHistory>>,
     /// Cancellation token to gracefully stop background uptime tasks
     pub shutdown_token: CancellationToken,
 }
@@ -218,49 +219,9 @@ pub fn snapshot_current_histories(state: &UptimeState) -> Vec<UptimeHistory> {
         .collect()
 }
 
-/// Handles the uptime monitoring stream endpoint using Server-Sent Events (SSE)
-///
-/// This function creates a real-time stream of uptime status updates for all configured sites.
-/// It periodically checks the status of each site (every 5 seconds by default) and pushes updates
-/// to connected clients via Server-Sent Events. The function limits concurrent site checks to
-/// prevent overwhelming the system with too many HTTP requests at once.
-///
-/// The implementation initializes all sites with a "Loading" status and then begins periodic checks.
-/// It maintains a history of the last `MAX_HISTORY_ENTRIES` status checks for each site and calculates the uptime
-/// percentage based on successful checks (excluding "Loading" statuses from the calculation).
-///
-/// # Arguments
-///
-/// * `state` - Shared uptime state containing configuration and historical data
-///
-/// # Returns
-///
-/// An SSE stream that continuously sends `UptimeHistory` data for all monitored sites
-///
-/// # Panics
-///
-/// This function might panic if `semaphore.acquire().await.unwrap()` fails.
-/// However, this should not happen in practice as the semaphore is always available.
-///
-/// # Examples
-///
-/// Using this in an Axum router:
-///
-/// ```rust,no_run
-/// use axum::{Router, routing::get};
-/// use iron_shield::uptime::{uptime_stream, UptimeState};
-/// use std::sync::{Arc, RwLock};
-/// use std::collections::HashMap;
-/// use std::collections::VecDeque;
-///
-/// // Assuming you have an uptime_state set up
-/// let app = Router::new()
-///     .route("/uptime", get(uptime_stream));
-/// ```
+/// Start the server's monitoring service, independent of connected clients.
 #[allow(clippy::too_many_lines)]
-pub async fn uptime_stream(
-    State(state): State<Arc<UptimeState>>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<axum::response::sse::Event, Infallible>>> {
+pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()> {
     // Clone the config and history for use in the stream
     let config = state.config.clone();
     let history_map = state.history.clone();
@@ -270,9 +231,8 @@ pub async fn uptime_stream(
     let semaphore = Arc::new(Semaphore::new(10)); // Limit to 10 concurrent checks
 
     // Create a channel to send updates from the checker task
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let tx = state.updates.clone();
     let shutdown_token = state.shutdown_token.clone();
-    let shutdown_receiver = state.shutdown_events.subscribe();
 
     {
         if let Ok(config_guard) = config.read() {
@@ -298,7 +258,7 @@ pub async fn uptime_stream(
 
     // Spawn a task to periodically check sites and send updates
     let shutdown_token_for_task = shutdown_token.clone();
-    let telemetry_state = Arc::clone(&state);
+    let telemetry_state = Arc::clone(state);
     tokio::spawn(async move {
         info!("Starting uptime monitoring service");
 
@@ -364,13 +324,7 @@ pub async fn uptime_stream(
             };
 
             if !disabled_updates.is_empty() {
-                if let Err(err) = tx.send(disabled_updates) {
-                    info!(
-                        error = %err,
-                        "SSE client disconnected before receiving disabled updates; stopping monitoring loop"
-                    );
-                    break;
-                }
+                let _ = tx.send(disabled_updates);
             }
 
             let mut sites_due = Vec::new();
@@ -434,13 +388,7 @@ pub async fn uptime_stream(
                 updates
             };
 
-            if let Err(err) = tx.send(loading_updates) {
-                info!(
-                    error = %err,
-                    "SSE client disconnected before receiving loading updates; stopping monitoring loop"
-                );
-                break;
-            }
+            let _ = tx.send(loading_updates);
 
             let mut tasks = Vec::new();
             for site in sites_due {
@@ -452,7 +400,9 @@ pub async fn uptime_stream(
                 let semaphore = semaphore.clone();
 
                 let task = tokio::spawn(async move {
-                    let _permit = semaphore.acquire().await.unwrap();
+                    let Ok(_permit) = semaphore.acquire().await else {
+                        return;
+                    };
                     debug!("Starting uptime check for site: {site_name}");
 
                     let SiteCheckResult {
@@ -535,19 +485,34 @@ pub async fn uptime_stream(
                 });
             }
         }
-    });
+    })
+}
+
+/// Subscribe to monitoring updates, beginning with the current snapshot.
+pub async fn uptime_stream(
+    State(state): State<Arc<UptimeState>>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<axum::response::sse::Event, Infallible>>> {
+    let updates = state.updates.subscribe();
+    let shutdown_receiver = state.shutdown_events.subscribe();
+    let snapshot = snapshot_current_histories(&state);
 
     info!("Client connected to uptime SSE stream");
 
     // Convert the receiving end of the channel into a stream
-    let uptime_stream = UnboundedReceiverStream::new(rx).map(|uptime_data| {
-        if let Ok(event) = axum::response::sse::Event::default().json_data(&uptime_data) {
-            Ok(event)
-        } else {
-            error!("Failed to serialize uptime data for SSE");
-            Ok(axum::response::sse::Event::default().data("Error"))
-        }
-    });
+    let initial = tokio_stream::once(snapshot);
+    let uptime_stream = initial
+        .chain(
+            BroadcastStream::new(updates)
+                .map(move |item| item.unwrap_or_else(|_| snapshot_current_histories(&state))),
+        )
+        .map(|uptime_data| {
+            if let Ok(event) = axum::response::sse::Event::default().json_data(&uptime_data) {
+                Ok(event)
+            } else {
+                error!("Failed to serialize uptime data for SSE");
+                Ok(axum::response::sse::Event::default().data("Error"))
+            }
+        });
 
     let maintenance_stream =
         BroadcastStream::new(shutdown_receiver).filter_map(|result| match result {
@@ -727,11 +692,12 @@ async fn check_site_status(client: &reqwest::Client, url: &str) -> SiteCheckResu
         }
     };
 
-    let response_time_ms = start.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+    let response_time_ms = (status == UptimeStatus::Up)
+        .then(|| start.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
 
     SiteCheckResult {
         status,
-        response_time_ms: Some(response_time_ms),
+        response_time_ms,
     }
 }
 
@@ -741,6 +707,84 @@ mod tests {
     use crate::config::Config;
     use std::collections::VecDeque;
     use std::sync::{Arc, RwLock};
+
+    #[tokio::test]
+    async fn monitoring_continues_without_clients_and_clients_do_not_start_probes() {
+        use axum::response::IntoResponse;
+        use axum::{routing::head, Router};
+        use http_body_util::BodyExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let probe_count = Arc::clone(&count);
+        let app = Router::new().route(
+            "/",
+            head(move || {
+                let probe_count = Arc::clone(&probe_count);
+                async move {
+                    probe_count.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = Arc::new(UptimeState {
+            config: Arc::new(RwLock::new(Config {
+                sites: vec![crate::config::Site {
+                    name: "local".into(),
+                    url: format!("http://{address}"),
+                    category: String::new(),
+                    tags: vec![],
+                    monitor_interval_secs: 5,
+                    disabled: false,
+                    uptime_percentage: 0.0,
+                }],
+                ..Config::default()
+            })),
+            history: Arc::new(RwLock::new(HashMap::new())),
+            config_file_path: std::path::PathBuf::new(),
+            shutdown_events: tokio::sync::broadcast::channel(1).0,
+            updates: tokio::sync::broadcast::channel(32).0,
+            shutdown_token: CancellationToken::new(),
+        });
+        let monitor = start_monitoring(&state);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while count.load(Ordering::SeqCst) < 1
+                || snapshot_current_histories(&state)[0].status != UptimeStatus::Up
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let first = uptime_stream(State(Arc::clone(&state))).await;
+        let mut body = first.into_response().into_body();
+        let frame = tokio::time::timeout(Duration::from_secs(1), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        let event = String::from_utf8(frame.to_vec()).unwrap();
+        assert!(event.contains("\"site_id\":\"local\""));
+        assert!(event.contains("\"status\":\"up\""));
+        let second = uptime_stream(State(Arc::clone(&state))).await;
+        drop((body, second));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        tokio::time::timeout(Duration::from_secs(7), async {
+            while count.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        state.shutdown_token.cancel();
+        monitor.await.unwrap();
+        mock.abort();
+    }
 
     fn make_history(statuses: &[UptimeStatus]) -> VecDeque<HistoryEntry> {
         statuses
@@ -877,10 +921,7 @@ mod tests {
             ]
         );
         assert_eq!(uptime_history.response_time_ms, Some(120));
-        assert_eq!(
-            uptime_history.max_history_entries,
-            MAX_HISTORY_ENTRIES
-        );
+        assert_eq!(uptime_history.max_history_entries, MAX_HISTORY_ENTRIES);
 
         // Check that timestamp is reasonable (within a few seconds of now)
         let current_time = std::time::SystemTime::now()
@@ -965,12 +1006,35 @@ mod tests {
             history,
             config_file_path,
             shutdown_events,
+            updates: tokio::sync::broadcast::channel(32).0,
             shutdown_token,
         };
 
         // Verify that the state can be created without issues
         assert!(uptime_state.config.read().is_ok());
         assert!(uptime_state.history.read().is_ok());
+    }
+
+    #[tokio::test]
+    async fn response_time_is_only_recorded_for_successful_probes() {
+        use axum::{http::StatusCode, routing::head, Router};
+
+        let app = Router::new()
+            .route("/up", head(|| async { StatusCode::OK }))
+            .route("/down", head(|| async { StatusCode::SERVICE_UNAVAILABLE }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        let up = check_site_status(&client, &format!("http://{address}/up")).await;
+        assert_eq!(up.status, UptimeStatus::Up);
+        assert!(up.response_time_ms.is_some());
+
+        let down = check_site_status(&client, &format!("http://{address}/down")).await;
+        assert_eq!(down.status, UptimeStatus::Down);
+        assert_eq!(down.response_time_ms, None);
+        server.abort();
     }
 
     #[tokio::test]
@@ -983,7 +1047,7 @@ mod tests {
         let result =
             check_site_status(&client, "http://definitely-not-a-real-domain-12345.com").await;
         assert_eq!(result.status, UptimeStatus::Down);
-        assert!(result.response_time_ms.is_some());
+        assert_eq!(result.response_time_ms, None);
     }
 
     // Test the data structures
@@ -1053,6 +1117,7 @@ mod tests {
         let client = reqwest::Client::new();
         let result = check_site_status(&client, "https://httpbin.org/status/500").await;
         assert_eq!(result.status, UptimeStatus::Down);
+        assert_eq!(result.response_time_ms, None);
     }
 
     #[tokio::test]

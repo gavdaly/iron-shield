@@ -12,10 +12,11 @@
 
 use crate::config::{ConfigWatcher, CONFIG_FILE};
 use crate::error::Result;
+use crate::icons::{icon, IconState};
 use crate::index::generate_index;
 use crate::settings::save_config;
 use crate::telemetry::track_site_click;
-use crate::uptime::{uptime_stream, UptimeState};
+use crate::uptime::{start_monitoring, uptime_stream, UptimeState};
 use axum::{
     routing::{get, post},
     Router,
@@ -96,12 +97,14 @@ pub async fn run(
     // Create uptime state with the config from ConfigWatcher
     let history_map = Arc::new(RwLock::new(HashMap::new()));
     let (shutdown_tx, _) = broadcast::channel(16);
+    let (updates, _) = broadcast::channel(32);
 
     let uptime_state = Arc::new(UptimeState {
         config: config_rwlock,
         history: history_map,
         config_file_path: config_path.clone(), // Clone for UptimeState
         shutdown_events: shutdown_tx.clone(),
+        updates,
         shutdown_token: cancel_token.clone(),
     });
 
@@ -111,13 +114,22 @@ pub async fn run(
         static_dir.to_string_lossy()
     );
 
+    let icon_routes = Router::new()
+        .route("/api/icon", get(icon))
+        .with_state(Arc::new(IconState::new(Arc::clone(&uptime_state.config))));
+
+    let usage = tokio::task::spawn_blocking(crate::telemetry::usage_telemetry_from_env)
+        .await
+        .unwrap_or_default();
     let app = Router::new()
         .route("/", get(generate_index))
         .route("/api/config", post(save_config))
         .route("/api/telemetry/click", post(track_site_click))
+        .layer(axum::Extension(usage.clone()))
         .route("/uptime", get(uptime_stream))
         .nest_service("/static", ServeDir::new(static_dir))
-        .with_state(uptime_state.clone());
+        .with_state(uptime_state.clone())
+        .merge(icon_routes);
 
     tracing::debug!("Routes configured");
 
@@ -135,12 +147,19 @@ pub async fn run(
     let listener = tokio::net::TcpListener::bind(address).await.map_err(|e| {
         crate::error::IronShieldError::Generic(format!("Failed to bind to address: {e}"))
     })?;
-    if let Err(e) = axum::serve(listener, app.into_make_service())
+    let monitor = start_monitoring(&uptime_state);
+    let shutdown = cancel_token.clone();
+    let result = axum::serve(listener, app.into_make_service())
         .with_graceful_shutdown(async move {
             cancel_token.cancelled().await;
         })
-        .await
-    {
+        .await;
+    shutdown.cancel();
+    let _ = monitor.await;
+    if let Some(provider) = usage.0 {
+        let _ = tokio::task::spawn_blocking(move || provider.shutdown()).await;
+    }
+    if let Err(e) = result {
         return Err(crate::error::IronShieldError::Generic(format!(
             "Server error: {e}"
         )));

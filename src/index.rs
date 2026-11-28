@@ -1,8 +1,6 @@
-use crate::config::Clock;
 use crate::settings::{ConfigUpdate, SiteUpdate};
 use crate::uptime::UptimeState;
-use crate::utils;
-use askama_axum::Template;
+use askama::Template;
 use axum::{
     extract::State,
     http::StatusCode,
@@ -54,7 +52,6 @@ pub struct IndexTemplate {
     /// Application configuration containing site information and settings
     config: crate::config::Config,
     /// Current UTC time as a formatted string for display in the template
-    current_time: String,
     /// JSON representation of the configuration for the frontend settings modal
     config_json: String,
     /// Maximum number of uptime history entries shown in the UI
@@ -111,7 +108,6 @@ pub async fn generate_index(State(state): State<Arc<UptimeState>>) -> impl IntoR
             drop(config_guard); // Explicitly drop the lock as soon as possible
 
             // Get current UTC time from utility function
-            let current_time = utils::get_current_time_string();
 
             let config_for_client = ConfigUpdate {
                 site_name: config.site_name.clone(),
@@ -145,7 +141,6 @@ pub async fn generate_index(State(state): State<Arc<UptimeState>>) -> impl IntoR
 
             let template = IndexTemplate {
                 config,
-                current_time,
                 config_json,
                 max_history_entries: crate::uptime::MAX_HISTORY_ENTRIES,
             };
@@ -175,7 +170,7 @@ pub async fn generate_index(State(state): State<Arc<UptimeState>>) -> impl IntoR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, Site};
+    use crate::config::{Clock, Config, Site};
     use axum::http::StatusCode;
     use http_body_util::BodyExt;
     use std::collections::HashMap;
@@ -232,6 +227,7 @@ mod tests {
             history: Arc::new(RwLock::new(HashMap::new())),
             config_file_path: std::path::PathBuf::from("test-config.json5"),
             shutdown_events,
+            updates: broadcast::channel(32).0,
             shutdown_token: CancellationToken::new(),
         })
     }
@@ -246,7 +242,6 @@ mod tests {
         let config = build_config("Test Dashboard", Clock::Hour12);
         let template = IndexTemplate {
             config,
-            current_time: "10:00:00 UTC".to_string(),
             config_json: "{}".to_string(),
             max_history_entries: crate::uptime::MAX_HISTORY_ENTRIES,
         };
@@ -259,14 +254,13 @@ mod tests {
             rendered.contains("<title>Test Dashboard</title>"),
             "rendered template should include site title"
         );
-        assert!(
-            rendered.contains("data-format=\"12hour\""),
-            "rendered template should respect clock format"
-        );
+        assert!(!rendered.contains("id=\"clock-container\""));
         assert!(
             rendered.contains("https://docs.example.com"),
             "rendered template should include site URL"
         );
+        assert!(rendered.contains("class=\"site-icon\""));
+        assert!(rendered.contains("class=\"site-favicon\""));
     }
 
     #[tokio::test]

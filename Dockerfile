@@ -1,32 +1,19 @@
-# Stage 1: Build the backend and frontend
-FROM rust:1.76 AS builder
+FROM node:26.13.1-bookworm-slim AS frontend
+WORKDIR /app/frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/src ./src
+RUN npm run build
 
+FROM rust:1.100.0-bookworm AS builder
 WORKDIR /app
+COPY . .
+RUN cargo build --release --locked
 
-# Copy over the manifests
-COPY ./ ./
-
-# Build the backend and frontend
-RUN cargo build --release
-
-# Stage 2: Create the final image
-FROM debian:bullseye-slim
+FROM debian:bookworm-slim
 WORKDIR /app
-
-# Copy the backend binary
-COPY --from=builder /app/target/release/iron_shield .
-
-# Copy the frontend assets
-COPY --from=builder /app/frontend/dist ./frontend/dist
-
-# Copy templates
-COPY --from=builder /app/templates ./templates
-
-# Set the path to the templates
-ENV TEMPLATES_DIR=/app/templates
-
-# Expose the port
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /app/target/release/iron_shield ./iron_shield
+COPY --from=frontend /app/frontend/dist ./frontend/dist
 EXPOSE 3000
-
-# Run the app
 CMD ["/app/iron_shield"]

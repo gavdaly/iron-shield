@@ -1,17 +1,29 @@
 default: check
 
-build:
+frontend:
+    npm --prefix frontend ci
+    npm --prefix frontend run build
+
+build: frontend
     cargo build
 
-run:
+run: frontend
     cargo run
 
-test:
+test: frontend
     cargo test
+
+# Fast, hermetic checks intended for local development and pull requests.
+test-fast: frontend
+    cargo test --lib --test server_unit_test --test settings_unit_test
+
+# Browser coverage currently provisions a browser and reaches an external service.
+test-browser:
+    cargo test --features browser-tests --test playwright_test
 
 test-integration:
     # Run integration tests specifically
-    cargo test --test playwright_test
+    cargo test --features browser-tests --test playwright_test
 
 clean:
     cargo clean
@@ -22,10 +34,20 @@ fmt:
 clippy:
     cargo clippy --all-targets --all-features -- -W clippy::all -W clippy::pedantic
 
+# Lint the shipped application without provisioning the optional browser test driver.
+clippy-fast:
+    cargo clippy --lib --bins -- -W clippy::all -W clippy::pedantic
+
 check:
     just fmt
     just clippy
     just test
+
+# Read-only quality gate: suitable for CI and safe to run before opening a PR.
+ci:
+    cargo fmt --check
+    just clippy-fast
+    just test-fast
 
 # Coverage commands
 coverage:

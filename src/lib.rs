@@ -81,6 +81,9 @@ pub mod config;
 /// site bookmarks and current time display.
 pub mod index;
 
+/// Favicon discovery and serving.
+pub mod icons;
+
 /// Server operations module
 ///
 /// Contains the main web server implementation using the Axum framework. This module

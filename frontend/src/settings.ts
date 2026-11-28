@@ -140,7 +140,6 @@ function applyInitialValues(): void {
     }
 
     const siteNameInput = document.getElementById("settings-site-name") as HTMLInputElement | null;
-    const clockSelect = document.getElementById("settings-clock-format") as HTMLSelectElement | null;
     const telemetryInput = document.getElementById(
         "settings-telemetry-endpoint",
     ) as HTMLInputElement | null;
@@ -150,13 +149,6 @@ function applyInitialValues(): void {
         siteNameInput.addEventListener("input", () => {
             configData!.site_name = siteNameInput.value;
             clearInputError(siteNameInput);
-        });
-    }
-
-    if (clockSelect) {
-        clockSelect.value = configData.clock;
-        clockSelect.addEventListener("change", () => {
-            configData!.clock = clockSelect.value;
         });
     }
 
@@ -491,7 +483,6 @@ function saveSettings(): void {
     hideNotification();
 
     const siteNameInput = document.getElementById("settings-site-name") as HTMLInputElement | null;
-    const clockSelect = document.getElementById("settings-clock-format") as HTMLSelectElement | null;
     const telemetryInput = document.getElementById(
         "settings-telemetry-endpoint",
     ) as HTMLInputElement | null;
@@ -504,10 +495,6 @@ function saveSettings(): void {
         }
     }
 
-    if (clockSelect) {
-        configData.clock = clockSelect.value;
-    }
-
     if (telemetryInput) {
         const trimmed = telemetryInput.value.trim();
         configData.opentelemetry_endpoint = trimmed.length > 0 ? trimmed : null;
@@ -515,7 +502,7 @@ function saveSettings(): void {
 
     const validationErrors = validateSites();
     if (telemetryInput && !validateOptionalUrlInput(telemetryInput)) {
-        validationErrors.push("OpenTelemetry endpoint must be a valid URL.");
+        validationErrors.push("Legacy telemetry endpoint must be a valid URL.");
     }
     if (validationErrors.length > 0) {
         showNotification(`Validation errors:\n${validationErrors.join("\n")}`, "error");

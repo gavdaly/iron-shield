@@ -1,14 +1,44 @@
 /* Filter controls + overlays (filters.ts) */
-.site-toolbar {
-    position: fixed;
-    top: 1.25rem;
-    right: 1.25rem;
-    width: auto;
-    margin: 0;
+.dashboard-footer {
+    margin-top: auto;
+    padding-top: 3rem;
     display: flex;
-    justify-content: flex-end;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+}
+
+.footer-action {
+    display: inline-flex;
+    align-items: center;
     gap: 0.5rem;
-    z-index: 1200;
+    min-height: 2.75rem;
+    padding: 0.45rem 0.65rem;
+    border: 1px solid transparent;
+    border-radius: 0.6rem;
+    background: transparent;
+    color: var(--color-text-secondary);
+    font: inherit;
+    font-size: var(--text-sm);
+    cursor: pointer;
+}
+
+.footer-action:hover, .footer-action:focus-visible {
+    background: var(--color-surface);
+    color: var(--color-text-primary);
+}
+
+.footer-action:focus-visible {
+    outline: 2px solid var(--color-focus-ring);
+    outline-offset: 2px;
+}
+
+.footer-action kbd {
+    padding: 0 0.35rem;
+    border: 1px solid var(--color-border);
+    border-radius: 0.25rem;
+    font: inherit;
+    font-size: 0.75rem;
 }
 
 .site-filter-button {
@@ -39,14 +69,6 @@
 .site-filter-button:focus-visible {
     background: var(--theme-button-bg-hover);
     border-color: var(--color-accent-primary);
-}
-
-.site-settings-link {
-    position: fixed;
-    bottom: 1.25rem;
-    right: 1.25rem;
-    text-decoration: none;
-    z-index: 1200;
 }
 
 .site-filters-overlay {
@@ -230,11 +252,6 @@
 }
 
 @media (max-width: 768px) {
-    .site-toolbar {
-        top: 1rem;
-        right: 1rem;
-    }
-
     .site-filters-overlay {
         padding: 3.5rem 1rem 1rem;
     }

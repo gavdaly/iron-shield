@@ -1,0 +1,59 @@
+# Iron Shield: lightweight launcher and uptime tracker
+
+**Design brief · November 26, 2026**  
+Repository: [gavdaly/iron-shield](https://github.com/gavdaly/iron-shield). This is a plan, not a repository change or deployment.
+
+## Goal
+
+A fast, locally hosted start page for your services, with enough monitoring to answer “is it up right now?” and “what happened in the last little while?” Keep the latest state and a short history in RAM. Send telemetry to an OpenTelemetry Collector; let its downstream backend own long-term retention. Think Uptime Kuma for the essentials, without requiring a database or a heavyweight UI.
+
+The quick read of `main` found a Rust/Axum launcher with JSON5 configuration, uptime probes, and the last 50 results per site held in memory. Its `opentelemetry_endpoint` currently gets application-specific JSON, not standard OTLP. The review was static; throughput and resource use have not been measured.
+
+## 1. Probe fast, retain little, export standard telemetry
+
+- Keep one latest result per monitored service: state, timestamp, duration, and a bounded failure category. Show **unknown** until the first result, and **stale** when no recent check has completed. A launcher-only link has no probe and no uptime badge.
+- Keep a small per-service ring buffer. Trim by both elapsed time and sample count; suggest 15 minutes and 100 samples as starting defaults, configurable globally with per-service overrides. At a 5-second interval, 100 samples are only about 8 minutes; the time window is an upper bound, not a guarantee.
+- Reuse one pooled HTTP client, spread checks with jitter, and cap total concurrent probes. Avoid stacking multiple pending runs for the same service. Give each probe a deadline and keep response bodies small or unread unless a probe explicitly needs one.
+- Export standard [OTLP/HTTP](https://opentelemetry.io/docs/specs/otlp/) to a Collector with the OpenTelemetry SDK. Start with probe count/outcome, duration histogram, latest known up/down value, and an export-drop counter. Use stable service IDs and bounded attributes, never raw client IPs, credentials, full URLs, or arbitrary error strings.
+- Decouple probes from the exporter: a bounded asynchronous buffer, batched sends, request deadlines, and capped retry/backoff. When full, drop old pending telemetry in favour of newer data and count the loss; do not block probes or create a local disk spool. The dashboard works without a Collector. If the old JSON sink is in use, keep it explicitly named as a temporary legacy path rather than silently switching its wire format.
+
+## 2. Make the launcher quick to configure and quick to open
+
+- Keep existing JSON5 files working. Add TOML first, mapped to the same validated configuration model. Only add YAML if there is a real use for it. Validate IDs, URLs, durations, and tag requirements at startup; use stable IDs through display renames. Restart-to-apply is enough for the first version.
+- Give links optional sections, pinning, sort order, short labels and search aliases. Keep launcher URLs separate from probe targets so bookmarks, private URLs and non-monitored entries don't become automatic probes. Keep the default UI simple: server-render the permitted link and status snapshot, then send small status deltas over a single SSE stream. Reconnect from a fresh filtered snapshot, and cap client buffers so slow readers can't grow memory.
+- Search the visible links on the client; there is no need for a server index. Keep the first paint independent of JavaScript, icon discovery, live tag lookups, and the telemetry exporter.
+
+## 3. Optional visibility by Defined Networking tags
+
+Use **Managed Nebula host tags**, not Nebula groups. This answers which enrolled *device* is connecting; it does not identify the human behind a shared device. For example, a device tagged `nas-access` sees the NAS link and its uptime status; devices without that tag see neither. Entries without tag requirements follow the configured default visibility.
+
+- Bind to the Nebula interface where practical, or put a trusted proxy on that interface. Derive identity from the verified overlay source, not the public IP or a forwarding header supplied by a client. If a proxy is used, accept its identity assertion only across the trusted proxy path, with direct access disabled and caller-supplied forwarding headers stripped.
+- Build an in-memory overlay IP → host tag map from trusted Managed Nebula inventory. Prefer a background refresh using the smallest read-only API permission that supports it. Verify the host tag and overlay address fields with a real inventory entry before wiring it up. Keep credentials out of config checked into Git. A local trusted inventory snapshot can support an initial dry run without control-plane access.
+- Reuse one visibility function on the rendered page, status API, live updates, and icon routes, including direct requests. Exclude private service names and IDs from anything rendered for an unauthorized client. When a map is missing, stale past its allowed age, or ambiguous, fail closed for restricted entries. Re-evaluate open live streams after tag refresh and remove revoked entries, or force a filtered reconnect. Avoid recording IP history; keep the lookup transient.
+- This governs visibility inside Iron Shield only. Leave actual NAS access enforced by Nebula permissions and NAS authentication. Do not assume a hidden link is an access control for the NAS itself.
+
+## 4. Favicons without slowing down the launcher
+
+Precedence: **configured local override → discovered favicon → bundled default**.
+
+1. If an override exists, serve that asset from Iron Shield’s static icon directory. Resolve only within that directory. If it is invalid, report a config warning and use the default; don't silently fetch a different icon.
+2. Otherwise show the bundled default immediately. Schedule one deduplicated background lookup for an uncached service: inspect a small slice of the configured homepage for `rel=icon`, then try the origin's `/favicon.ico` if no usable icon is found.
+3. Cache the image locally when found and cache misses too so restarts and page views don't refetch. Invalidate on explicit refresh or when the configured discovery URL changes. Bound total cache size and lookup concurrency. No third-party favicon service and no browser requests to private service origins.
+4. Fetch only for admin-configured services, never user-supplied request URLs. Allow the intended internal origin explicitly. Restrict schemes, origins and redirects, validate resolved destinations, set short deadlines and byte limits, and send no ambient credentials. Accept trusted raster formats (including ICO) for downloaded icons; use the default for unsupported content. Serve cached icons through the same visibility policy as the service.
+
+## Implementation order and checks
+
+| Phase | Work | Acceptance check |
+| --- | --- | --- |
+| 1. Monitoring core | Standard OTLP, age-and-count retention, non-blocking export, probe limits | A real Collector receives OTLP metrics. With the Collector down, probe timing remains steady and the queue stays capped. Fast and slow probes both expire samples by age. Restart returns unknown until a fresh result. |
+| 2. Launcher | TOML with JSON5 parity, optional probes, sections and pins, snapshot plus SSE | The same config in either format yields the same launcher. Launcher-only entries produce no requests. Initial links render without JavaScript; a reconnect gets a correct snapshot without an unbounded event queue. |
+| 3. Favicons | Local override, cached discovery, bundled fallback | Override wins without a fetch. Discovery checks homepage and fallback once. A cached miss survives restart. Oversized or unexpected content fails safely, and a slow icon origin does not slow the page. |
+| 4. Managed Nebula | Trusted device tag inventory and one visibility policy | Test from two authorized test devices, one with and one without the tag. NAS link, status API, live events and icons follow the same rule. Revocation or stale inventory hides the entry, including for a previously open stream. NAS access controls remain separate. |
+
+Before expanding scope, measure idle memory, first-page response time and probe delay with a representative config, then repeat with the Collector offline. Use those results to guide tuning instead of adding databases, background workers or plugins up front.
+
+### References
+
+- [OpenTelemetry Protocol specification](https://opentelemetry.io/docs/specs/otlp/)
+- [Defined Networking API](https://www.defined.net/docs/api/)
+- [Managing Managed Nebula hosts](https://www.defined.net/docs/guides/managing-hosts/)

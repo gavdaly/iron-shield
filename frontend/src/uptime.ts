@@ -82,7 +82,12 @@ function updateSiteCard(info: UptimeInfo): void {
     const normalizedStatus = info.status.toLowerCase();
     const isLoadingStatus = normalizedStatus === "loading";
 
+    if (isLoadingStatus) {
+      return;
+    }
+
     if (!isLoadingStatus) {
+      card.dataset.status = normalizedStatus;
       uptimeElement.className = `uptime ${normalizedStatus}`;
       const statusText = formatStatus(normalizedStatus);
       const percentage = info.uptime_percentage.toFixed(1);
@@ -90,7 +95,7 @@ function updateSiteCard(info: UptimeInfo): void {
       uptimeElement.innerHTML = `
         <span class="status-text">${statusText}</span>
         <div class="uptime-details">
-          <span class="uptime-percentage">${percentage}%</span>
+          <span class="uptime-percentage">Uptime ${percentage}%</span>
           <span class="avg-response-time">${averageResponse}</span>
         </div>
       `;
@@ -323,6 +328,7 @@ function formatAverageResponseLabel(history: HistorySample[]): string {
 
 function calculateAverageResponseTime(history: HistorySample[]): number | null {
   const responseTimes = history
+    .filter((sample) => sample.status.toLowerCase() === "up")
     .map((sample) => sample.response_time_ms)
     .filter((value): value is number => typeof value === "number" && !Number.isNaN(value) && value >= 0);
 

@@ -1,6 +1,5 @@
 interface ClickTelemetryPayload {
     site_name: string;
-    site_url: string;
 }
 
 function sendClickTelemetry(payload: ClickTelemetryPayload): void {
@@ -9,8 +8,7 @@ function sendClickTelemetry(payload: ClickTelemetryPayload): void {
 
     if (navigator.sendBeacon) {
         const blob = new Blob([body], { type: "application/json" });
-        navigator.sendBeacon(endpoint, blob);
-        return;
+        if (navigator.sendBeacon(endpoint, blob)) return;
     }
 
     fetch(endpoint, {
@@ -43,10 +41,10 @@ export function initSiteClickTelemetry(): void {
         }
 
         const card = link.closest<HTMLElement>(".site-card");
-        const siteName = card?.dataset.siteName || link.textContent || link.href;
+        const siteName = card?.dataset.siteName;
+        if (!siteName) return;
         sendClickTelemetry({
             site_name: siteName,
-            site_url: link.href,
         });
     });
 }

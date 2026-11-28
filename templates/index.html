@@ -14,62 +14,9 @@
     </head>
 
     <body data-max-history="{{ max_history_entries }}">
-        {% match config.clock %} {% when Clock::Hour24 %}
-        <header role="banner">
-            <div id="clock-container" aria-label="Current time">
-                <div
-                    id="time"
-                    data-format="24hour"
-                    aria-live="polite"
-                    aria-atomic="true"
-                >{{current_time}}</div>
-            </div>
-        </header>
-        {% when Clock::Hour12 %}
-        <header role="banner">
-            <div id="clock-container" aria-label="Current time">
-                <div
-                    id="time"
-                    data-format="12hour"
-                    aria-live="polite"
-                    aria-atomic="true"
-                >{{current_time}}</div>
-            </div>
-        </header>
-        {% when Clock::None %} {% endmatch %}
-
         <main id="main-content" role="main">
+        <h1 class="sr-only">Services</h1>
         <nav role="navigation" aria-label="Site shortcuts">
-            <div class="site-toolbar">
-                <button
-                    id="site-filters-toggle"
-                    class="site-filter-button toolbar-icon-button"
-                    type="button"
-                    aria-haspopup="true"
-                    aria-expanded="false"
-                    aria-controls="site-filters-panel"
-                    aria-label="Open filters"
-                >
-                    <svg
-                        aria-hidden="true"
-                        focusable="false"
-                        viewBox="0 0 24 24"
-                        width="20"
-                        height="20"
-                        class="site-filter-icon"
-                    >
-                        <path
-                            d="M4 6h16M7 12h10m-7 6h4"
-                            fill="none"
-                            stroke="currentColor"
-                            stroke-width="2"
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                        />
-                    </svg>
-                    <span class="sr-only">Open filters</span>
-                </button>
-            </div>
             <div
                 id="site-filters-overlay"
                 class="site-filters-overlay"
@@ -144,10 +91,26 @@
                 {% endfor %}
             </div>
         </nav>
+        <footer class="dashboard-footer" aria-label="Dashboard controls">
+        <button
+            id="site-filters-toggle"
+            class="footer-action"
+            type="button"
+            aria-haspopup="dialog"
+            aria-expanded="false"
+            aria-controls="site-filters-panel"
+            aria-label="Open filters"
+        >
+            <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="18" height="18">
+                <path d="M4 6h16M7 12h10m-7 6h4" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>Search &amp; filter</span>
+            <kbd aria-hidden="true">/</kbd>
+        </button>
         <button
             id="settings-open-button"
             type="button"
-            class="site-filter-button toolbar-icon-button site-settings-link"
+            class="footer-action"
             aria-label="Open settings"
             aria-haspopup="dialog"
             aria-controls="settings-modal"
@@ -174,8 +137,9 @@
                     stroke-width="1.5"
                 />
             </svg>
-            <span class="sr-only">Settings</span>
+            <span>Settings</span>
         </button>
+        </footer>
 
         <div id="settings-modal" class="settings-modal" aria-hidden="true" hidden>
             <div class="settings-modal__overlay" data-settings-close></div>
@@ -250,7 +214,7 @@
                                 <option value="light">Light</option>
                             </select>
                             <p class="settings-helper-text">
-                                Switch between light and dark backgrounds for the clock, buttons, and cards.
+                                Switch between light and dark colors.
                             </p>
                         </div>
                         <div class="form-group">
@@ -263,21 +227,7 @@
                             />
                         </div>
                         <div class="form-group">
-                            <label for="settings-clock-format">Clock Format</label>
-                            <select id="settings-clock-format">
-                                <option value="none" {% if config.clock == Clock::None %}selected{% endif %}>
-                                    No Clock
-                                </option>
-                                <option value="24hour" {% if config.clock == Clock::Hour24 %}selected{% endif %}>
-                                    24 Hour Format
-                                </option>
-                                <option value="12hour" {% if config.clock == Clock::Hour12 %}selected{% endif %}>
-                                    12 Hour Format
-                                </option>
-                            </select>
-                        </div>
-                        <div class="form-group">
-                            <label for="settings-telemetry-endpoint">OpenTelemetry Endpoint</label>
+                            <label for="settings-telemetry-endpoint">Legacy telemetry endpoint</label>
                             <input
                                 type="url"
                                 id="settings-telemetry-endpoint"
@@ -286,7 +236,7 @@
                                 autocomplete="off"
                             />
                             <p class="settings-helper-text">
-                                Optional: forward uptime snapshots to an external collector for long-term history.
+                                Optional: forward uptime snapshots and site opens as legacy JSON.
                             </p>
                         </div>
                     </section>

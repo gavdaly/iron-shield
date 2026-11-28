@@ -1,0 +1,5 @@
+{
+  site_name: "Container smoke test",
+  clock: "None",
+  sites: [],
+}

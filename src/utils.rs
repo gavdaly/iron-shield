@@ -67,6 +67,6 @@ mod tests {
     #[test]
     fn test_get_current_time_string_not_empty() {
         let time_string = get_current_time_string();
-        assert!(!time_string.is_empty());
+        assert_ne!(time_string, "");
     }
 }

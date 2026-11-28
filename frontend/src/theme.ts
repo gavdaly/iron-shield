@@ -34,8 +34,8 @@ function detectInitialTheme(): ThemeMode {
     return stored;
   }
 
-  usingSystemPreference = true;
-  return window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  usingSystemPreference = false;
+  return "dark";
 }
 
 function applyTheme(theme: ThemeMode): void {

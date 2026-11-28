@@ -160,6 +160,7 @@ fn create_test_uptime_state(config_file_path: PathBuf) -> Arc<UptimeState> {
         history: Arc::new(RwLock::new(std::collections::HashMap::new())),
         config_file_path,
         shutdown_events,
+        updates: broadcast::channel(32).0,
         shutdown_token: CancellationToken::new(),
     })
 }

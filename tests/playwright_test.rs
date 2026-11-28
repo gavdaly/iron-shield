@@ -142,7 +142,7 @@ async fn test_config_loading() {
 }
 
 #[tokio::test]
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "browser-tests"))]
 async fn integration_start_up() {
     use playwright::Playwright;
 

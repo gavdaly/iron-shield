@@ -1,0 +1,3 @@
+# Server-rendered launcher with incremental client updates
+
+Iron Shield uses Axum and Askama to render the launcher on the server, with small TypeScript components applying live updates. This keeps links usable before client code loads and retains the existing accessibility and settings behavior. Leptos was considered for reactive Rust components; its browser WebAssembly build and hydration would add a migration and runtime cost that is not justified by the current dashboard. Revisit this decision if the interface becomes substantially more interactive or a Rust-only frontend becomes a goal.

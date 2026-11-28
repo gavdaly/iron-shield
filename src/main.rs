@@ -32,12 +32,12 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 
 mod config;
 mod error;
+mod icons;
 mod index;
 mod server;
 mod settings;
 mod telemetry;
 mod uptime;
-mod utils;
 
 use crate::error::IronShieldError;
 

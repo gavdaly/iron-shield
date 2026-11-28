@@ -1,24 +1,59 @@
 use crate::error::Result;
 use crate::uptime::{snapshot_current_histories, UptimeState};
 use axum::{
-    extract::{Json, State},
-    http::{HeaderMap, StatusCode},
+    extract::{Extension, Json, State},
+    http::StatusCode,
     response::IntoResponse,
 };
+use opentelemetry::logs::{LogRecord, Logger, LoggerProvider};
+use opentelemetry_sdk::logs::SdkLoggerProvider;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{debug, warn};
 
+#[derive(Clone, Default)]
+pub struct UsageTelemetry(pub Option<SdkLoggerProvider>);
+
+/// Configure OTLP only when a collector endpoint is explicitly provided.
+pub fn usage_telemetry_from_env() -> UsageTelemetry {
+    if ![
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+    ]
+    .iter()
+    .any(|key| std::env::var(key).is_ok_and(|value| !value.trim().is_empty()))
+    {
+        return UsageTelemetry::default();
+    }
+    match opentelemetry_otlp::LogExporter::builder()
+        .with_http()
+        .build()
+    {
+        Ok(exporter) => UsageTelemetry(Some(
+            SdkLoggerProvider::builder()
+                .with_batch_exporter(exporter)
+                .build(),
+        )),
+        Err(error) => {
+            warn!("Could not initialize OTLP usage telemetry: {error}");
+            UsageTelemetry::default()
+        }
+    }
+}
+
+fn emit_site_opened(provider: &SdkLoggerProvider, dashboard_name: String, site_name: String) {
+    let logger = provider.logger("iron_shield.usage");
+    let mut record = logger.create_log_record();
+    record.set_event_name("site_opened");
+    record.set_timestamp(std::time::SystemTime::now());
+    record.add_attribute("dashboard.name", dashboard_name);
+    record.add_attribute("site.name", site_name);
+    logger.emit(record);
+}
+
 #[derive(Deserialize, Serialize, Clone)]
 pub struct SiteClickEvent {
     pub site_name: String,
-    pub site_url: String,
-}
-
-#[derive(Serialize)]
-struct HeaderRecord {
-    name: String,
-    value: String,
 }
 
 #[derive(Serialize)]
@@ -26,8 +61,7 @@ struct ClickTelemetryPayload {
     dashboard_name: String,
     generated_at: u64,
     site_name: String,
-    site_url: String,
-    headers: Vec<HeaderRecord>,
+    event: &'static str,
 }
 
 /// Payload delivered to the OpenTelemetry collector endpoint.
@@ -100,27 +134,36 @@ pub async fn send_uptime_snapshot(
 /// Receive click tracking events from the frontend and forward them to the telemetry collector.
 pub async fn track_site_click(
     State(state): State<Arc<UptimeState>>,
-    headers: HeaderMap,
+    Extension(usage): Extension<UsageTelemetry>,
     Json(payload): Json<SiteClickEvent>,
 ) -> impl IntoResponse {
-    if payload.site_name.trim().is_empty() || payload.site_url.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            "site_name and site_url are required",
-        )
-            .into_response();
+    let configured = state.config.read().is_ok_and(|config| {
+        config
+            .sites
+            .iter()
+            .any(|site| site.name == payload.site_name)
+    });
+    if !configured {
+        return (StatusCode::BAD_REQUEST, "Unknown site").into_response();
+    }
+
+    if let Some(provider) = &usage.0 {
+        if let Ok(config) = state.config.read() {
+            emit_site_opened(
+                provider,
+                config.site_name.clone(),
+                payload.site_name.clone(),
+            );
+        }
     }
 
     if let Some((endpoint, dashboard_name)) = telemetry_destination(&state) {
-        let header_records = header_records(&headers);
-        let click = payload.clone();
         tokio::spawn(async move {
             let telemetry_payload = ClickTelemetryPayload {
                 dashboard_name,
                 generated_at: current_timestamp(),
-                site_name: click.site_name,
-                site_url: click.site_url,
-                headers: header_records,
+                site_name: payload.site_name,
+                event: "site_opened",
             };
 
             if let Err(err) = post_telemetry(&endpoint, &telemetry_payload).await {
@@ -142,20 +185,11 @@ pub fn telemetry_destination(state: &Arc<UptimeState>) -> Option<(String, String
     Some((endpoint, config_guard.site_name.clone()))
 }
 
-fn header_records(headers: &HeaderMap) -> Vec<HeaderRecord> {
-    headers
-        .iter()
-        .map(|(name, value)| HeaderRecord {
-            name: name.as_str().to_string(),
-            value: String::from_utf8_lossy(value.as_bytes()).to_string(),
-        })
-        .collect()
-}
-
 async fn post_telemetry(endpoint: &str, payload: &impl Serialize) -> Result<()> {
     let client = reqwest::Client::new();
     let response = client
         .post(endpoint)
+        .timeout(std::time::Duration::from_secs(5))
         .json(payload)
         .send()
         .await
@@ -175,4 +209,142 @@ fn current_timestamp() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{routing::post, Router};
+    use std::{collections::HashMap, path::PathBuf, sync::RwLock, time::Duration};
+    use tokio::sync::{broadcast, mpsc};
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn usage_event_is_exported_as_otlp_protobuf() {
+        use opentelemetry_otlp::WithExportConfig;
+        use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+        use prost::Message;
+
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let collector = Router::new().route(
+            "/v1/logs",
+            post(move |body: axum::body::Bytes| {
+                let sender = sender.clone();
+                async move {
+                    sender.send(body).unwrap();
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let exporter = opentelemetry_otlp::LogExporter::builder()
+                .with_http()
+                .with_endpoint(format!("http://{address}/v1/logs"))
+                .build()
+                .unwrap();
+            let provider = SdkLoggerProvider::builder()
+                .with_batch_exporter(exporter)
+                .build();
+            emit_site_opened(&provider, "Dashboard".into(), "Example".into());
+            provider.force_flush().unwrap();
+            provider.shutdown().unwrap();
+        })
+        .await
+        .unwrap();
+
+        let bytes = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let request = ExportLogsServiceRequest::decode(bytes).unwrap();
+        let records = &request.resource_logs[0].scope_logs[0].log_records;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].event_name, "site_opened");
+        assert_ne!(records[0].time_unix_nano, 0);
+        let attributes = &records[0].attributes;
+        assert_eq!(attributes.len(), 2);
+        assert!(attributes
+            .iter()
+            .any(|attribute| attribute.key == "site.name"
+                && format!("{:?}", attribute.value).contains("Example")));
+        assert!(attributes
+            .iter()
+            .any(|attribute| attribute.key == "dashboard.name"
+                && format!("{:?}", attribute.value).contains("Dashboard")));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn configured_click_sends_only_usage_details() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let collector = Router::new().route(
+            "/",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let sender = sender.clone();
+                async move {
+                    sender.send(body).unwrap();
+                    StatusCode::ACCEPTED
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+        let mut config: crate::config::Config = json5::from_str(
+            r#"{
+            site_name: "Test dashboard",
+            sites: [{ name: "Example", url: "https://example.com/private?secret=hidden", tags: [] }]
+        }"#,
+        )
+        .unwrap();
+        config.opentelemetry_endpoint = Some(format!("http://{address}/"));
+        let state = Arc::new(UptimeState {
+            config: Arc::new(RwLock::new(config)),
+            history: Arc::new(RwLock::new(HashMap::new())),
+            config_file_path: PathBuf::new(),
+            shutdown_events: broadcast::channel(1).0,
+            updates: broadcast::channel(1).0,
+            shutdown_token: CancellationToken::new(),
+        });
+
+        let response = track_site_click(
+            State(Arc::clone(&state)),
+            Extension(UsageTelemetry::default()),
+            Json(SiteClickEvent {
+                site_name: "Example".into(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let event = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event["event"], "site_opened");
+        assert_eq!(event["site_name"], "Example");
+        assert_eq!(event["dashboard_name"], "Test dashboard");
+        assert!(event["generated_at"].as_u64().is_some());
+        assert_eq!(event.as_object().unwrap().len(), 4);
+
+        let response = track_site_click(
+            State(state),
+            Extension(UsageTelemetry::default()),
+            Json(SiteClickEvent {
+                site_name: "Unknown".into(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), receiver.recv())
+                .await
+                .is_err()
+        );
+        server.abort();
+    }
 }
