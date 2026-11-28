@@ -14,8 +14,10 @@ See the implementation roadmap for phase details and acceptance criteria.
 
 ## Next: monitoring core
 
-- [ ] Add stable, validated service IDs and distinguish `launch_url` from an
-  optional probe target, while migrating existing `disabled` configuration.
+- [x] Add stable, validated service IDs across configuration, monitoring,
+  settings, browser updates, and metrics.
+- [ ] Distinguish the launch URL from an optional probe target while preserving
+  the disabled setting.
 - [x] Run probing as a single boot-time service independently of browser
   connections (covered by a lifecycle test).
 - [x] Model `Unknown`, `Stale`, timestamped results, and bounded failure
@@ -32,7 +34,7 @@ See the implementation roadmap for phase details and acceptance criteria.
   OTLP/HTTP metrics and verify its protobuf collector contract. Site-open events
   use the separate OTLP logs exporter. A cumulative counter tracks update
   signals coalesced or overwritten while exporting.
-- [ ] Add migration tests for stable IDs and separate probe targets.
+- [ ] Test separate probe targets and disabled settings.
 - [x] Test the probe timeout and failure categories with deterministic local cases.
 
 ## Then: launcher and live updates

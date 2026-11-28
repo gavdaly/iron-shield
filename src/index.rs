@@ -117,6 +117,7 @@ pub async fn generate_index(State(state): State<Arc<UptimeState>>) -> impl IntoR
                     .sites
                     .iter()
                     .map(|site| SiteUpdate {
+                        id: site.id.clone(),
                         name: site.name.clone(),
                         url: site.url.clone(),
                         category: site.category.clone(),
@@ -197,6 +198,7 @@ mod tests {
             clock,
             opentelemetry_endpoint: None,
             sites: vec![Site {
+                id: "Docs".to_string(),
                 name: "Docs".to_string(),
                 url: "https://docs.example.com".to_string(),
                 category: "Reference".to_string(),

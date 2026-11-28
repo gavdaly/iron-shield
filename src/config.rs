@@ -1,5 +1,6 @@
 use notify::{recommended_watcher, Event, EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -111,6 +112,9 @@ pub struct Config {
 /// ```
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Site {
+    /// Persistent identifier independent of the display name and URL.
+    #[serde(default)]
+    pub id: String,
     /// Display name for the site
     pub name: String,
     /// URL of the site
@@ -130,6 +134,32 @@ pub struct Site {
     /// This field is populated at runtime with data from the uptime monitoring system
     #[serde(default, skip_serializing, skip_deserializing)]
     pub uptime_percentage: f64,
+}
+
+/// Generate an opaque service ID using operating-system randomness.
+///
+/// # Errors
+/// Returns an error if the operating system cannot provide random bytes.
+pub fn new_site_id() -> crate::error::Result<String> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|err| {
+        crate::error::IronShieldError::from(format!("Could not generate service ID: {err}"))
+    })?;
+    let mut id = String::with_capacity(32);
+    for byte in bytes {
+        let _ = write!(id, "{byte:02x}");
+    }
+    Ok(id)
+}
+
+/// IDs are safe to use in browser attributes and telemetry.
+#[must_use]
+pub fn valid_site_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 impl Default for Config {
@@ -198,6 +228,13 @@ impl Config {
                 config_file_path.display()
             ))
         })?;
+
+        let mut ids = std::collections::HashSet::new();
+        for site in &config.sites {
+            if !valid_site_id(&site.id) || !ids.insert(&site.id) {
+                return Err(crate::error::IronShieldError::from("Service IDs must be unique and contain only letters, numbers, hyphens or underscores"));
+            }
+        }
 
         tracing::info!(
             "Configuration loaded successfully from {}",
@@ -511,6 +548,7 @@ mod tests {
                 clock: "Hour12",
                 sites: [
                     {{
+                        id: "docs",
                         name: "Docs",
                         url: "https://example.com",
                         category: "Reference",
@@ -547,6 +585,7 @@ mod tests {
             r#"{{
                 sites: [
                     {{
+                        id: "example",
                         name: "Example",
                         url: "https://example.org",
                         tags: [],
@@ -567,6 +606,20 @@ mod tests {
         assert_eq!(config.sites.len(), 1);
         assert_eq!(config.sites[0].category, "");
         assert_eq!(config.sites[0].monitor_interval_secs, 900);
+    }
+
+    #[test]
+    fn rejects_duplicate_or_invalid_ids_without_modifying_config() {
+        for ids in [("same", "same"), ("bad id", "other"), ("", "other")] {
+            let file = NamedTempFile::new().unwrap();
+            let input = format!(
+                r#"{{sites:[{{id:"{}", name:"a",url:"http://a",tags:[]}},{{id:"{}",name:"b",url:"http://b",tags:[]}}]}}"#,
+                ids.0, ids.1
+            );
+            fs::write(file.path(), &input).unwrap();
+            assert!(Config::load(&file.path().to_path_buf()).is_err());
+            assert_eq!(fs::read_to_string(file.path()).unwrap(), input);
+        }
     }
 
     #[test]
@@ -599,6 +652,7 @@ mod tests {
     #[test]
     fn site_creation_with_all_fields() {
         let site = Site {
+            id: "Test Site".to_string(),
             name: "Test Site".to_string(),
             url: "https://test.com".to_string(),
             category: "Test Category".to_string(),
@@ -620,6 +674,7 @@ mod tests {
     #[test]
     fn site_creation_with_default_category() {
         let site = Site {
+            id: "Test Site".to_string(),
             name: "Test Site".to_string(),
             url: "https://test.com".to_string(),
             category: String::default(), // This will use the serde default
@@ -648,6 +703,7 @@ mod tests {
     fn site_default_uptime_percentage() {
         // Create a blank site and check that uptime_percentage defaults to 0.0
         let site = Site {
+            id: "Test Site".to_string(),
             name: "Test Site".to_string(),
             url: "https://example.com".to_string(),
             category: "Test".to_string(),

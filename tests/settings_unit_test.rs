@@ -4,7 +4,7 @@ use axum::{
     response::IntoResponse,
 };
 use http_body_util::BodyExt; // For .collect()
-use iron_shield::config::{Clock, Config, Site, DEFAULT_MONITOR_INTERVAL_SECS};
+use iron_shield::config::{Clock, Config, DEFAULT_MONITOR_INTERVAL_SECS};
 use iron_shield::error::IronShieldError;
 use iron_shield::settings::{ConfigUpdate, SiteUpdate};
 use iron_shield::uptime::UptimeState;
@@ -24,6 +24,7 @@ async fn test_config_update_validate_valid() {
         opentelemetry_endpoint: None,
         sites: vec![
             SiteUpdate {
+                id: "Google".to_string(),
                 name: "Google".to_string(),
                 url: "https://www.google.com".to_string(),
                 category: "Search".to_string(),
@@ -32,6 +33,7 @@ async fn test_config_update_validate_valid() {
                 disabled: false,
             },
             SiteUpdate {
+                id: "Rust-lang".to_string(),
                 name: "Rust-lang".to_string(),
                 url: "https://www.rust-lang.org".to_string(),
                 category: "Programming".to_string(),
@@ -84,6 +86,7 @@ async fn test_config_update_validate_empty_site_entry_name() {
         clock: "24hour".to_string(),
         opentelemetry_endpoint: None,
         sites: vec![SiteUpdate {
+            id: String::new(),
             name: String::new(),
             url: "https://www.google.com".to_string(),
             category: "Search".to_string(),
@@ -107,6 +110,7 @@ async fn test_config_update_validate_empty_site_entry_url() {
         clock: "24hour".to_string(),
         opentelemetry_endpoint: None,
         sites: vec![SiteUpdate {
+            id: "Google".to_string(),
             name: "Google".to_string(),
             url: String::new(),
             category: "Search".to_string(),
@@ -130,6 +134,7 @@ async fn test_config_update_validate_invalid_site_entry_url() {
         clock: "24hour".to_string(),
         opentelemetry_endpoint: None,
         sites: vec![SiteUpdate {
+            id: "Google".to_string(),
             name: "Google".to_string(),
             url: "invalid-url".to_string(),
             category: "Search".to_string(),
@@ -183,6 +188,7 @@ async fn test_save_config_success() {
         clock: "12hour".to_string(),
         opentelemetry_endpoint: None,
         sites: vec![SiteUpdate {
+            id: String::new(),
             name: "New Site".to_string(),
             url: "https://new.example.com".to_string(),
             category: "Test".to_string(),
@@ -209,23 +215,9 @@ async fn test_save_config_success() {
     // Verify file content
     let file_content = fs::read_to_string(&temp_config_path)
         .expect("Failed to read updated config file in test_save_config_success");
-    let expected_config = Config {
-        site_name: "Updated Site Name".to_string(),
-        clock: Clock::Hour12,
-        opentelemetry_endpoint: None,
-        sites: vec![Site {
-            name: "New Site".to_string(),
-            url: "https://new.example.com".to_string(),
-            category: "Test".to_string(),
-            tags: vec!["new".to_string()],
-            monitor_interval_secs: DEFAULT_MONITOR_INTERVAL_SECS,
-            disabled: false,
-            uptime_percentage: 0.0,
-        }],
-    };
-    let expected_json = json5::to_string(&expected_config)
-        .expect("Failed to serialize expected config to JSON5 in test_save_config_success");
-    assert_eq!(file_content, expected_json);
+    let saved: Config = json5::from_str(&file_content).unwrap();
+    assert!(iron_shield::config::valid_site_id(&saved.sites[0].id));
+    assert_eq!(saved.sites[0].name, "New Site");
 
     // Verify in-memory config update
     let config_guard = state
@@ -236,6 +228,7 @@ async fn test_save_config_success() {
     assert_eq!(config_guard.clock, Clock::Hour12);
     assert_eq!(config_guard.sites.len(), 1);
     assert_eq!(config_guard.sites[0].name, "New Site");
+    assert_eq!(config_guard.sites[0].id, saved.sites[0].id);
 }
 
 #[tokio::test]

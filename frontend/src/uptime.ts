@@ -70,8 +70,7 @@ function updateSiteCard(info: UptimeInfo): void {
   const siteCards = document.querySelectorAll<HTMLElement>(".site-card");
 
   siteCards.forEach((card) => {
-    const siteName = card.querySelector<HTMLElement>(".site-name")?.textContent?.trim();
-    if (!siteName || siteName !== info.site_id) {
+    if (card.dataset.siteId !== info.site_id) {
       return;
     }
 

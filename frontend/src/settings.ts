@@ -1,6 +1,7 @@
 import { trapFocus } from "./a11y.ts";
 
 interface SiteConfig {
+    id: string;
     name: string;
     url: string;
     category: string;
@@ -201,6 +202,7 @@ function handleAddSite(): void {
     }
 
     const newSite: SiteConfig = {
+        id: "",
         name: nameInput.value.trim(),
         url: urlInput.value.trim(),
         category: categoryInput.value.trim(),

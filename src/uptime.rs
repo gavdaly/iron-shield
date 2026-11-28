@@ -66,7 +66,7 @@ pub enum UptimeStatus {
 ///
 /// # Fields
 ///
-/// * `site_id` - Unique identifier for the site (typically the site name)
+/// * `site_id` - Persistent identifier for the site
 /// * `status` - Current status of the site (Up, Down, or Loading)
 /// * `timestamp` - Unix timestamp when this record was created
 /// * `history` - A collection of the last `MAX_HISTORY_ENTRIES` status checks for trend analysis
@@ -133,7 +133,7 @@ pub struct HistoryEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UptimeHistory {
-    /// Unique identifier for the site (typically the site name)
+    /// Persistent identifier for the site
     pub site_id: String,
     /// Current status of the site (Up, Down, or Loading)
     pub status: UptimeStatus,
@@ -235,7 +235,8 @@ pub fn snapshot_current_histories(state: &UptimeState) -> Vec<UptimeHistory> {
     let Ok(mut latest_results) = state.latest_results.write() else {
         return Vec::new();
     };
-    latest_results.retain(|name, _| config_guard.sites.iter().any(|site| site.name == *name));
+    latest_results.retain(|name, _| config_guard.sites.iter().any(|site| site.id == *name));
+    history_guard.retain(|id, _| config_guard.sites.iter().any(|site| site.id == *id));
     history_guard
         .iter_mut()
         .map(|(site_name, history)| {
@@ -256,7 +257,7 @@ pub fn snapshot_current_histories(state: &UptimeState) -> Vec<UptimeHistory> {
             let status = config_guard
                 .sites
                 .iter()
-                .find(|site| site.name == *site_name)
+                .find(|site| site.id == *site_name)
                 .map_or(status, |site| {
                     if site.disabled {
                         UptimeStatus::Disabled
@@ -310,7 +311,7 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
             for site in &sites_to_initialize {
                 if let Ok(mut history_guard) = history_map.write() {
                     history_guard
-                        .entry(site.name.clone())
+                        .entry(site.id.clone())
                         .or_insert_with(VecDeque::new);
                 } else {
                     error!(
@@ -379,7 +380,7 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
             };
 
             last_check_times
-                .retain(|site_name, _| sites_snapshot.iter().any(|site| site.name == *site_name));
+                .retain(|site_name, _| sites_snapshot.iter().any(|site| site.id == *site_name));
 
             let disabled_updates = {
                 let mut history_guard = match history_map.write() {
@@ -393,17 +394,17 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
                 let mut updates = Vec::new();
                 for site in &sites_snapshot {
                     let site_history = history_guard
-                        .entry(site.name.clone())
+                        .entry(site.id.clone())
                         .or_insert_with(VecDeque::new);
 
                     if site.disabled {
-                        last_check_times.remove(&site.name);
+                        last_check_times.remove(&site.id);
                         let last_status = site_history.back().map(|entry| entry.status);
                         if last_status != Some(UptimeStatus::Disabled) {
                             apply_final_status(site_history, UptimeStatus::Disabled, None, None);
                             let uptime_percentage = calculate_uptime_percentage(site_history);
                             updates.push(create_uptime_history(
-                                &site.name,
+                                &site.id,
                                 UptimeStatus::Disabled,
                                 site_history,
                                 uptime_percentage,
@@ -421,7 +422,7 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
 
             let mut sites_due = Vec::new();
             for site in &sites_snapshot {
-                if site.disabled || in_flight.values().any(|name| name == &site.name) {
+                if site.disabled || in_flight.values().any(|name| name == &site.id) {
                     continue;
                 }
 
@@ -430,13 +431,13 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
                     .max(crate::config::MIN_MONITOR_INTERVAL_SECS);
                 let required_interval = Duration::from_secs(interval_secs);
 
-                let should_check = match last_check_times.get(&site.name) {
+                let should_check = match last_check_times.get(&site.id) {
                     Some(&last_time) => now.duration_since(last_time) >= required_interval,
                     None => true,
                 };
 
                 if should_check {
-                    last_check_times.insert(site.name.clone(), now);
+                    last_check_times.insert(site.id.clone(), now);
                     sites_due.push(site.clone());
                 }
             }
@@ -457,7 +458,7 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
                 let mut updates = Vec::new();
                 for site in &sites_due {
                     let site_history = history_guard
-                        .entry(site.name.clone())
+                        .entry(site.id.clone())
                         .or_insert_with(VecDeque::new);
                     site_history.push_back(HistoryEntry {
                         timestamp: unix_now(),
@@ -471,7 +472,7 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
 
                     let uptime_percentage = calculate_uptime_percentage(site_history);
                     updates.push(create_uptime_history(
-                        &site.name,
+                        &site.id,
                         UptimeStatus::Loading,
                         site_history,
                         uptime_percentage,
@@ -490,7 +491,7 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
                 let tx = tx.clone();
                 let history_map = history_map.clone();
                 let config = config.clone();
-                let site_name = site.name.clone();
+                let site_name = site.id.clone();
                 let semaphore = semaphore.clone();
 
                 let task_name = site_name.clone();
@@ -507,7 +508,7 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
                     } = check_site_status(&client, &url).await;
                     if !config.read().is_ok_and(|config| {
                         config.sites.iter().any(|site| {
-                            site.name == site_name && site.url == url && !site.disabled
+                            site.id == site_name && site.url == url && !site.disabled
                         })
                     }) {
                         return;
@@ -836,6 +837,7 @@ mod tests {
             response_time_ms: Some(1),
         };
         let site = crate::config::Site {
+            id: "site".into(),
             name: "site".into(),
             url: "http://localhost".into(),
             category: String::new(),
@@ -863,6 +865,8 @@ mod tests {
             snapshot_current_histories(&state)[0].status,
             UptimeStatus::Unknown
         );
+        state.config.write().unwrap().sites[0].name = "renamed".into();
+        assert_eq!(snapshot_current_histories(&state)[0].site_id, "site");
         state
             .history
             .write()
@@ -941,6 +945,7 @@ mod tests {
         let state = Arc::new(UptimeState {
             config: Arc::new(RwLock::new(Config {
                 sites: vec![crate::config::Site {
+                    id: "local".into(),
                     name: "local".into(),
                     url: format!("http://{address}"),
                     category: String::new(),
@@ -993,6 +998,7 @@ mod tests {
             .unwrap()
             .sites
             .push(crate::config::Site {
+                id: "slow".into(),
                 name: "slow".into(),
                 url: format!("http://{address}/slow"),
                 category: String::new(),
@@ -1050,6 +1056,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let sites = (0..12)
             .map(|i| crate::config::Site {
+                id: format!("site-{i}"),
                 name: format!("site-{i}"),
                 url: format!("http://{address}/{i}"),
                 category: String::new(),

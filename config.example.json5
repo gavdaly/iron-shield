@@ -4,6 +4,7 @@
     "opentelemetry_endpoint": null,
     "sites": [
         {
+            "id": "google",
             "name": "Google",
             "url": "https://www.google.com",
             "category": "Search",
@@ -12,6 +13,7 @@
             "disabled": false
         },
         {
+            "id": "invalid-site",
             "name": "Invalid Site",
             "url": "http://invalid.url.com",
             "category": "Test",
@@ -20,6 +22,7 @@
             "disabled": false
         },
         {
+            "id": "example",
             "name": "Example",
             "url": "https://example.com",
             "category": "Examples",

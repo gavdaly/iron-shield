@@ -120,7 +120,15 @@ impl ConfigUpdate {
             _ => return Err(crate::error::IronShieldError::from("Invalid clock format")),
         }
 
+        let mut ids = std::collections::HashSet::new();
         for site in &self.sites {
+            if !site.id.is_empty()
+                && (!crate::config::valid_site_id(&site.id) || !ids.insert(&site.id))
+            {
+                return Err(crate::error::IronShieldError::from(
+                    "Service IDs must be unique and valid",
+                ));
+            }
             if site.name.trim().is_empty() {
                 return Err(crate::error::IronShieldError::from(
                     "Site name cannot be empty",
@@ -200,6 +208,9 @@ impl ConfigUpdate {
 /// ```
 #[derive(Deserialize, Serialize, Clone)]
 pub struct SiteUpdate {
+    /// Persistent service ID; empty for newly created services.
+    #[serde(default)]
+    pub id: String,
     /// The display name for the site
     pub name: String,
     /// The URL to monitor
@@ -283,16 +294,23 @@ pub async fn save_config(
         let sites: Vec<crate::config::Site> = payload
             .sites
             .into_iter()
-            .map(|site_update| crate::config::Site {
-                name: site_update.name,
-                url: site_update.url,
-                category: site_update.category,
-                tags: site_update.tags,
-                monitor_interval_secs: site_update.monitor_interval_secs,
-                disabled: site_update.disabled,
-                uptime_percentage: 0.0, // Initialize to 0.0, will be updated by uptime service
+            .map(|site_update| {
+                Ok(crate::config::Site {
+                    id: if site_update.id.is_empty() {
+                        crate::config::new_site_id()?
+                    } else {
+                        site_update.id
+                    },
+                    name: site_update.name,
+                    url: site_update.url,
+                    category: site_update.category,
+                    tags: site_update.tags,
+                    monitor_interval_secs: site_update.monitor_interval_secs,
+                    disabled: site_update.disabled,
+                    uptime_percentage: 0.0, // Initialize to 0.0, will be updated by uptime service
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
 
         // Create a new configuration based on the payload
         let new_config = Config {
@@ -348,6 +366,7 @@ mod tests {
             clock: "24hour".to_string(),
             opentelemetry_endpoint: None,
             sites: vec![SiteUpdate {
+                id: "Example".to_string(),
                 name: "Example".to_string(),
                 url: "https://example.com".to_string(),
                 category: "Web".to_string(),
@@ -391,6 +410,7 @@ mod tests {
             clock: "24hour".to_string(),
             opentelemetry_endpoint: None,
             sites: vec![SiteUpdate {
+                id: String::new(),
                 name: String::new(),
                 url: "https://example.com".to_string(),
                 category: "Web".to_string(),
@@ -415,6 +435,7 @@ mod tests {
             clock: "24hour".to_string(),
             opentelemetry_endpoint: None,
             sites: vec![SiteUpdate {
+                id: "Example".to_string(),
                 name: "Example".to_string(),
                 url: "invalid-url".to_string(),
                 category: "Web".to_string(),
@@ -436,6 +457,7 @@ mod tests {
             clock: "24hour".to_string(),
             opentelemetry_endpoint: None,
             sites: vec![SiteUpdate {
+                id: "Example".to_string(),
                 name: "Example".to_string(),
                 url: "https://example.com".to_string(),
                 category: "Web".to_string(),
@@ -482,6 +504,7 @@ mod tests {
     #[test]
     fn test_site_update_creation() {
         let site_update = SiteUpdate {
+            id: "Test Site".to_string(),
             name: "Test Site".to_string(),
             url: "https://test.com".to_string(),
             category: "Test Category".to_string(),

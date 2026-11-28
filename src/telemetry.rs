@@ -137,13 +137,13 @@ fn uptime_metrics_payload(
     let mut availability = Vec::new();
     let mut latency = Vec::new();
     for history in snapshot_current_histories(state) {
-        if !config
+        let Some(site) = config
             .sites
             .iter()
-            .any(|site| site.name == history.site_id && !site.disabled)
-        {
+            .find(|site| site.id == history.site_id && !site.disabled)
+        else {
             continue;
-        }
+        };
         let value = match history.status {
             UptimeStatus::Up => 1,
             UptimeStatus::Down => 0,
@@ -162,7 +162,8 @@ fn uptime_metrics_payload(
         let point = |value| NumberDataPoint {
             attributes: vec![
                 attribute("dashboard.name", dashboard),
-                attribute("site.name", &history.site_id),
+                attribute("site.name", &site.name),
+                attribute("site.id", &site.id),
             ],
             time_unix_nano: now,
             value: Some(number_data_point::Value::AsInt(value)),
@@ -346,9 +347,9 @@ mod tests {
         let mut config: crate::config::Config = json5::from_str(
             r#"{
             site_name: "Test dashboard", sites: [
-                { name: "Up", url: "https://example.com", tags: [] },
-                { name: "Down", url: "https://example.org", tags: [] },
-                { name: "Paused", url: "https://example.net", tags: [], disabled: true }
+                { id: "Up", name: "Up", url: "https://example.com", tags: [] },
+                { id: "Down", name: "Down", url: "https://example.org", tags: [] },
+                { id: "Paused", name: "Paused", url: "https://example.net", tags: [], disabled: true }
             ]
         }"#,
         )

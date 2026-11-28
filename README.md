@@ -44,6 +44,9 @@ Do not commit `config.json5`; it may contain internal service URLs.
 
 `config.example.json5` is the supported starting point. Each service has:
 
+- `id` — a unique, permanent identifier for the service. Use letters, numbers,
+  hyphens or underscores (up to 64 characters); keep it unchanged when editing
+  the name or URL. The settings editor creates IDs for new services.
 - `name` and `url` — the visible link.
 - `category` and `tags` — optional grouping and filtering metadata.
 - `monitor_interval_secs` — how often to check the service; the default is
@@ -62,7 +65,7 @@ OTLP/HTTP metrics URL, such as `http://localhost:4318/v1/metrics`. This setting
 previously sent application-specific JSON; it now sends OTLP protobuf metrics,
 so update any existing destination. The gauges `iron_shield.uptime` (1 for up,
 0 for down) and `iron_shield.probe.duration` (milliseconds for successful
-checks) carry dashboard and site names, never service URLs. Disabled and
+checks) carry dashboard and site names and service IDs, never service URLs. Disabled and
 not-yet-completed checks are omitted. Timestamps describe when the snapshot was
 exported, rather than the original probe time.
 
