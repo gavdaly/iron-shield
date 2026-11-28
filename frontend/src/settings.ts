@@ -4,6 +4,7 @@ interface SiteConfig {
     id: string;
     name: string;
     url: string;
+    probe_url: string | null;
     category: string;
     tags: string[];
     monitor_interval_secs: number;
@@ -89,6 +90,7 @@ function normalizeSiteConfig(site: SiteConfig): SiteConfig {
 
     return {
         ...site,
+        probe_url: site.probe_url ?? null,
         monitor_interval_secs: normalizedInterval,
         disabled: Boolean(site.disabled),
     };
@@ -205,6 +207,7 @@ function handleAddSite(): void {
         id: "",
         name: nameInput.value.trim(),
         url: urlInput.value.trim(),
+        probe_url: null,
         category: categoryInput.value.trim(),
         tags: parseTags(tagsInput.value),
         monitor_interval_secs: DEFAULT_MONITOR_INTERVAL_SECS,
@@ -266,6 +269,16 @@ function createSiteItem(site: SiteConfig, index: number): HTMLElement {
         validateUrlInput,
         "text",
         "https://example.com",
+    );
+
+    const probeInput = createLabeledInput(
+        `site-probe-url-${index}`,
+        "Probe URL (optional)",
+        site.probe_url ?? "",
+        (value) => { site.probe_url = value.trim() || null; },
+        validateOptionalUrlInput,
+        "text",
+        "Defaults to the launch URL",
     );
 
     const categoryInput = createLabeledInput(
@@ -365,6 +378,7 @@ function createSiteItem(site: SiteConfig, index: number): HTMLElement {
     wrapper.append(
         nameInput,
         urlInput,
+        probeInput,
         categoryInput,
         intervalInput,
         disabledGroup,
@@ -580,6 +594,12 @@ function validateSites(): string[] {
             if (urlInput) {
                 setInputError(urlInput, "Please enter a valid URL (https://example.com)");
             }
+        }
+
+        if (site.probe_url && !isValidUrl(site.probe_url)) {
+            errors.push(`Site ${index + 1}: Invalid probe URL.`);
+            const probeInput = document.getElementById(`site-probe-url-${index}`) as HTMLInputElement | null;
+            if (probeInput) setInputError(probeInput, "Please enter a valid HTTP or HTTPS URL");
         }
 
         if (

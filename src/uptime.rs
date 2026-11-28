@@ -331,7 +331,7 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
         info!("Starting uptime monitoring service");
 
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
-        let mut last_check_times: HashMap<String, Instant> = HashMap::new();
+        let mut last_check_times: HashMap<String, (String, Instant)> = HashMap::new();
         let mut tasks = tokio::task::JoinSet::new();
         let mut in_flight = HashMap::new();
         let mut last_visible = HashMap::new();
@@ -432,12 +432,16 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
                 let required_interval = Duration::from_secs(interval_secs);
 
                 let should_check = match last_check_times.get(&site.id) {
-                    Some(&last_time) => now.duration_since(last_time) >= required_interval,
+                    Some((target, last_time)) => {
+                        target != site.probe_target()
+                            || now.duration_since(*last_time) >= required_interval
+                    }
                     None => true,
                 };
 
                 if should_check {
-                    last_check_times.insert(site.id.clone(), now);
+                    last_check_times
+                        .insert(site.id.clone(), (site.probe_target().to_string(), now));
                     sites_due.push(site.clone());
                 }
             }
@@ -487,7 +491,7 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
 
             for site in sites_due {
                 let client = client.clone();
-                let url = site.url.clone();
+                let url = site.probe_target().to_string();
                 let tx = tx.clone();
                 let history_map = history_map.clone();
                 let config = config.clone();
@@ -506,18 +510,13 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
                         response_time_ms,
                         failure,
                     } = check_site_status(&client, &url).await;
-                    if !config.read().is_ok_and(|config| {
-                        config.sites.iter().any(|site| {
-                            site.id == site_name && site.url == url && !site.disabled
-                        })
-                    }) {
-                        return;
-                    }
-                    debug!(
-                        "Uptime check completed for site: {site_name}, status: {status:?}, response_time_ms={response_time_ms:?}"
-                    );
-
                     {
+                        let Ok(config_guard) = config.read() else { return; };
+                        if !config_guard.sites.iter().any(|site| {
+                            site.id == site_name && site.probe_target() == url && !site.disabled
+                        }) {
+                            return;
+                        }
                         let mut history_guard = match history_map.write() {
                             Ok(guard) => guard,
                             Err(e) => {
@@ -840,6 +839,7 @@ mod tests {
             id: "site".into(),
             name: "site".into(),
             url: "http://localhost".into(),
+            probe_url: None,
             category: String::new(),
             tags: vec![],
             monitor_interval_secs: 900,
@@ -948,6 +948,7 @@ mod tests {
                     id: "local".into(),
                     name: "local".into(),
                     url: format!("http://{address}"),
+                    probe_url: None,
                     category: String::new(),
                     tags: vec![],
                     monitor_interval_secs: 5,
@@ -1001,6 +1002,7 @@ mod tests {
                 id: "slow".into(),
                 name: "slow".into(),
                 url: format!("http://{address}/slow"),
+                probe_url: None,
                 category: String::new(),
                 tags: vec![],
                 monitor_interval_secs: 11,
@@ -1018,6 +1020,139 @@ mod tests {
         state.shutdown_token.cancel();
         monitor.await.unwrap();
         mock.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_targets_fallback_and_paused_services_are_respected() {
+        use axum::{extract::Path, routing::head, Router};
+        use tokio::sync::{mpsc, Semaphore};
+
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let release = Arc::new(Semaphore::new(0));
+        let app = Router::new().route(
+            "/{path}",
+            head({
+                let release = Arc::clone(&release);
+                move |Path(path): Path<String>| {
+                    let started = started.clone();
+                    let release = Arc::clone(&release);
+                    async move {
+                        started.send(path.clone()).unwrap();
+                        if path == "probe" {
+                            release.acquire().await.unwrap().forget();
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let site =
+            |id: &str, url: &str, probe_url: Option<String>, disabled: bool| crate::config::Site {
+                id: id.into(),
+                name: id.into(),
+                url: url.into(),
+                probe_url,
+                category: String::new(),
+                tags: vec![],
+                monitor_interval_secs: 900,
+                disabled,
+                uptime_percentage: 0.0,
+            };
+        let state = Arc::new(UptimeState {
+            config: Arc::new(RwLock::new(Config {
+                sites: vec![
+                    site(
+                        "separate",
+                        &format!("http://{address}/launch"),
+                        Some(format!("http://{address}/probe")),
+                        false,
+                    ),
+                    site(
+                        "fallback",
+                        &format!("http://{address}/fallback"),
+                        None,
+                        false,
+                    ),
+                    site("paused", &format!("http://{address}/paused"), None, true),
+                ],
+                ..Config::default()
+            })),
+            history: Arc::new(RwLock::new(HashMap::new())),
+            latest_results: RwLock::new(HashMap::new()),
+            config_file_path: std::path::PathBuf::new(),
+            shutdown_events: tokio::sync::broadcast::channel(1).0,
+            updates: tokio::sync::broadcast::channel(32).0,
+            shutdown_token: CancellationToken::new(),
+        });
+        let monitor = start_monitoring(&state);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..2 {
+            seen.insert(
+                tokio::time::timeout(Duration::from_secs(3), starts.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            seen,
+            std::collections::HashSet::from(["probe".to_string(), "fallback".to_string()])
+        );
+        assert_eq!(
+            state.config.read().unwrap().sites[0].url,
+            format!("http://{address}/launch")
+        );
+        state.config.write().unwrap().sites[0].disabled = true;
+        release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let snapshot = snapshot_current_histories(&state);
+                if snapshot
+                    .iter()
+                    .find(|x| x.site_id == "separate")
+                    .is_some_and(|x| x.status == UptimeStatus::Disabled)
+                    && snapshot
+                        .iter()
+                        .find(|x| x.site_id == "fallback")
+                        .is_some_and(|x| x.status == UptimeStatus::Up)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!state.history.read().unwrap()["separate"]
+            .iter()
+            .any(|entry| entry.status == UptimeStatus::Up));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), starts.recv())
+                .await
+                .is_err()
+        );
+        state.config.write().unwrap().sites[1].probe_url =
+            Some(format!("http://{address}/new-target"));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), starts.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            "new-target"
+        );
+        state.config.write().unwrap().sites[2].disabled = false;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), starts.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            "paused"
+        );
+        state.shutdown_token.cancel();
+        monitor.await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]
@@ -1059,6 +1194,7 @@ mod tests {
                 id: format!("site-{i}"),
                 name: format!("site-{i}"),
                 url: format!("http://{address}/{i}"),
+                probe_url: None,
                 category: String::new(),
                 tags: vec![],
                 monitor_interval_secs: 900,

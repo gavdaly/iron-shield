@@ -48,6 +48,7 @@ Do not commit `config.json5`; it may contain internal service URLs.
   hyphens or underscores (up to 64 characters); keep it unchanged when editing
   the name or URL. The settings editor creates IDs for new services.
 - `name` and `url` — the visible link.
+- `probe_url` — optional HTTP or HTTPS address to check; when omitted, the launch URL is checked.
 - `category` and `tags` — optional grouping and filtering metadata.
 - `monitor_interval_secs` — how often to check the service; the default is
   900 seconds (15 minutes) and the minimum is 11 seconds. Checks time out after

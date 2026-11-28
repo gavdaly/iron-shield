@@ -49,6 +49,7 @@ async fn test_server_starts_and_serves_index() {
             id: "example".to_string(),
             name: "example.com".to_string(),
             url: "http://example.com".to_string(),
+            probe_url: None,
             category: "Test".to_string(),
             tags: vec!["test".to_string()],
             monitor_interval_secs: iron_shield::config::DEFAULT_MONITOR_INTERVAL_SECS,

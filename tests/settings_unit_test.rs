@@ -27,6 +27,7 @@ async fn test_config_update_validate_valid() {
                 id: "Google".to_string(),
                 name: "Google".to_string(),
                 url: "https://www.google.com".to_string(),
+                probe_url: None,
                 category: "Search".to_string(),
                 tags: vec!["web".to_string()],
                 monitor_interval_secs: DEFAULT_MONITOR_INTERVAL_SECS,
@@ -36,6 +37,7 @@ async fn test_config_update_validate_valid() {
                 id: "Rust-lang".to_string(),
                 name: "Rust-lang".to_string(),
                 url: "https://www.rust-lang.org".to_string(),
+                probe_url: None,
                 category: "Programming".to_string(),
                 tags: vec!["dev".to_string(), "oss".to_string()],
                 monitor_interval_secs: DEFAULT_MONITOR_INTERVAL_SECS,
@@ -89,6 +91,7 @@ async fn test_config_update_validate_empty_site_entry_name() {
             id: String::new(),
             name: String::new(),
             url: "https://www.google.com".to_string(),
+            probe_url: None,
             category: "Search".to_string(),
             tags: vec![],
             monitor_interval_secs: DEFAULT_MONITOR_INTERVAL_SECS,
@@ -113,6 +116,7 @@ async fn test_config_update_validate_empty_site_entry_url() {
             id: "Google".to_string(),
             name: "Google".to_string(),
             url: String::new(),
+            probe_url: None,
             category: "Search".to_string(),
             tags: vec![],
             monitor_interval_secs: DEFAULT_MONITOR_INTERVAL_SECS,
@@ -137,6 +141,7 @@ async fn test_config_update_validate_invalid_site_entry_url() {
             id: "Google".to_string(),
             name: "Google".to_string(),
             url: "invalid-url".to_string(),
+            probe_url: None,
             category: "Search".to_string(),
             tags: vec![],
             monitor_interval_secs: DEFAULT_MONITOR_INTERVAL_SECS,
@@ -191,10 +196,11 @@ async fn test_save_config_success() {
             id: String::new(),
             name: "New Site".to_string(),
             url: "https://new.example.com".to_string(),
+            probe_url: Some("http://monitor.example.com/health".into()),
             category: "Test".to_string(),
             tags: vec!["new".to_string()],
             monitor_interval_secs: DEFAULT_MONITOR_INTERVAL_SECS,
-            disabled: false,
+            disabled: true,
         }],
     };
 
@@ -218,6 +224,11 @@ async fn test_save_config_success() {
     let saved: Config = json5::from_str(&file_content).unwrap();
     assert!(iron_shield::config::valid_site_id(&saved.sites[0].id));
     assert_eq!(saved.sites[0].name, "New Site");
+    assert_eq!(
+        saved.sites[0].probe_url.as_deref(),
+        Some("http://monitor.example.com/health")
+    );
+    assert!(saved.sites[0].disabled);
 
     // Verify in-memory config update
     let config_guard = state
@@ -229,6 +240,8 @@ async fn test_save_config_success() {
     assert_eq!(config_guard.sites.len(), 1);
     assert_eq!(config_guard.sites[0].name, "New Site");
     assert_eq!(config_guard.sites[0].id, saved.sites[0].id);
+    assert_eq!(config_guard.sites[0].probe_url, saved.sites[0].probe_url);
+    assert!(config_guard.sites[0].disabled);
 }
 
 #[tokio::test]
@@ -273,4 +286,23 @@ async fn test_save_config_invalid_payload() {
         .read()
         .expect("Failed to acquire config read lock in test_save_config_invalid_payload"); // Removed .await
     assert_eq!(config_guard.site_name, "Initial Site");
+}
+
+#[test]
+fn probe_url_validation_allows_omission_and_rejects_invalid_targets() {
+    let mut payload: ConfigUpdate = serde_json::from_str(
+        r#"{
+        "site_name":"Dashboard", "clock":"none", "sites":[{
+            "name":"Example", "url":"https://example.com", "category":"", "tags":[]
+        }]
+    }"#,
+    )
+    .unwrap();
+    assert!(payload.validate().is_ok());
+    for invalid in ["", "not a url", "ftp://example.com"] {
+        payload.sites[0].probe_url = Some(invalid.into());
+        assert!(payload.validate().is_err(), "{invalid}");
+    }
+    payload.sites[0].probe_url = Some("http://localhost:3000/health".into());
+    assert!(payload.validate().is_ok());
 }

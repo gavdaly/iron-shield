@@ -148,6 +148,16 @@ impl ConfigUpdate {
                 )));
             }
 
+            if site
+                .probe_url
+                .as_deref()
+                .is_some_and(|target| !crate::config::valid_probe_url(target))
+            {
+                return Err(crate::error::IronShieldError::from(
+                    "Probe URL must be a valid HTTP or HTTPS URL",
+                ));
+            }
+
             if site.monitor_interval_secs < crate::config::MIN_MONITOR_INTERVAL_SECS {
                 return Err(crate::error::IronShieldError::from(format!(
                     "Monitor interval for {} must be at least {} seconds",
@@ -215,6 +225,9 @@ pub struct SiteUpdate {
     pub name: String,
     /// The URL to monitor
     pub url: String,
+    /// Optional HTTP(S) probe target; defaults to the launch URL.
+    #[serde(default)]
+    pub probe_url: Option<String>,
     /// The category of the site for organizational purposes
     pub category: String,
     /// A vector of tags to associate with the site
@@ -303,6 +316,7 @@ pub async fn save_config(
                     },
                     name: site_update.name,
                     url: site_update.url,
+                    probe_url: site_update.probe_url,
                     category: site_update.category,
                     tags: site_update.tags,
                     monitor_interval_secs: site_update.monitor_interval_secs,
@@ -369,6 +383,7 @@ mod tests {
                 id: "Example".to_string(),
                 name: "Example".to_string(),
                 url: "https://example.com".to_string(),
+                probe_url: None,
                 category: "Web".to_string(),
                 tags: vec!["test".to_string()],
                 monitor_interval_secs: crate::config::DEFAULT_MONITOR_INTERVAL_SECS,
@@ -413,6 +428,7 @@ mod tests {
                 id: String::new(),
                 name: String::new(),
                 url: "https://example.com".to_string(),
+                probe_url: None,
                 category: "Web".to_string(),
                 tags: vec!["test".to_string()],
                 monitor_interval_secs: crate::config::DEFAULT_MONITOR_INTERVAL_SECS,
@@ -438,6 +454,7 @@ mod tests {
                 id: "Example".to_string(),
                 name: "Example".to_string(),
                 url: "invalid-url".to_string(),
+                probe_url: None,
                 category: "Web".to_string(),
                 tags: vec!["test".to_string()],
                 monitor_interval_secs: crate::config::DEFAULT_MONITOR_INTERVAL_SECS,
@@ -460,6 +477,7 @@ mod tests {
                 id: "Example".to_string(),
                 name: "Example".to_string(),
                 url: "https://example.com".to_string(),
+                probe_url: None,
                 category: "Web".to_string(),
                 tags: vec!["test".to_string()],
                 monitor_interval_secs: invalid_interval,
@@ -507,6 +525,7 @@ mod tests {
             id: "Test Site".to_string(),
             name: "Test Site".to_string(),
             url: "https://test.com".to_string(),
+            probe_url: None,
             category: "Test Category".to_string(),
             tags: vec!["tag1".to_string(), "tag2".to_string()],
             monitor_interval_secs: crate::config::DEFAULT_MONITOR_INTERVAL_SECS,

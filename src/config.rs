@@ -119,6 +119,9 @@ pub struct Site {
     pub name: String,
     /// URL of the site
     pub url: String,
+    /// Optional HTTP(S) URL to probe instead of the launch URL.
+    #[serde(default)]
+    pub probe_url: Option<String>,
     /// Category for grouping sites
     #[serde(default)]
     pub category: String,
@@ -152,6 +155,13 @@ pub fn new_site_id() -> crate::error::Result<String> {
     Ok(id)
 }
 
+/// Return whether a probe URL uses HTTP or HTTPS and includes a host.
+#[must_use]
+pub fn valid_probe_url(target: &str) -> bool {
+    url::Url::parse(target)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+}
+
 /// IDs are safe to use in browser attributes and telemetry.
 #[must_use]
 pub fn valid_site_id(id: &str) -> bool {
@@ -176,6 +186,14 @@ impl Default for Config {
             opentelemetry_endpoint: None,
             sites: Vec::new(),
         }
+    }
+}
+
+impl Site {
+    /// Return the configured probe target, falling back to the launch URL.
+    #[must_use]
+    pub fn probe_target(&self) -> &str {
+        self.probe_url.as_deref().unwrap_or(&self.url)
     }
 }
 
@@ -231,6 +249,13 @@ impl Config {
 
         let mut ids = std::collections::HashSet::new();
         for site in &config.sites {
+            if let Some(target) = &site.probe_url {
+                if !valid_probe_url(target) {
+                    return Err(crate::error::IronShieldError::from(
+                        "Probe URL must be a valid HTTP or HTTPS URL",
+                    ));
+                }
+            }
             if !valid_site_id(&site.id) || !ids.insert(&site.id) {
                 return Err(crate::error::IronShieldError::from("Service IDs must be unique and contain only letters, numbers, hyphens or underscores"));
             }
@@ -655,6 +680,7 @@ mod tests {
             id: "Test Site".to_string(),
             name: "Test Site".to_string(),
             url: "https://test.com".to_string(),
+            probe_url: None,
             category: "Test Category".to_string(),
             tags: vec!["test".to_string(), "example".to_string()],
             monitor_interval_secs: DEFAULT_MONITOR_INTERVAL_SECS,
@@ -677,6 +703,7 @@ mod tests {
             id: "Test Site".to_string(),
             name: "Test Site".to_string(),
             url: "https://test.com".to_string(),
+            probe_url: None,
             category: String::default(), // This will use the serde default
             tags: vec![],
             monitor_interval_secs: default_monitor_interval_secs(),
@@ -706,6 +733,7 @@ mod tests {
             id: "Test Site".to_string(),
             name: "Test Site".to_string(),
             url: "https://example.com".to_string(),
+            probe_url: None,
             category: "Test".to_string(),
             tags: vec![],
             monitor_interval_secs: default_monitor_interval_secs(),
