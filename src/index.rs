@@ -117,8 +117,10 @@ pub async fn generate_index(State(state): State<Arc<UptimeState>>) -> impl IntoR
                     .sites
                     .iter()
                     .map(|site| SiteUpdate {
+                        id: site.id.clone(),
                         name: site.name.clone(),
                         url: site.url.clone(),
+                        probe_url: site.probe_url.clone(),
                         category: site.category.clone(),
                         tags: site.tags.clone(),
                         monitor_interval_secs: site.monitor_interval_secs,
@@ -197,8 +199,10 @@ mod tests {
             clock,
             opentelemetry_endpoint: None,
             sites: vec![Site {
+                id: "Docs".to_string(),
                 name: "Docs".to_string(),
                 url: "https://docs.example.com".to_string(),
+                probe_url: None,
                 category: "Reference".to_string(),
                 tags: vec!["docs".to_string()],
                 monitor_interval_secs: crate::config::DEFAULT_MONITOR_INTERVAL_SECS,
@@ -225,6 +229,7 @@ mod tests {
         Arc::new(UptimeState {
             config: Arc::new(RwLock::new(config)),
             history: Arc::new(RwLock::new(HashMap::new())),
+            latest_results: std::sync::RwLock::new(std::collections::HashMap::new()),
             config_file_path: std::path::PathBuf::from("test-config.json5"),
             shutdown_events,
             updates: broadcast::channel(32).0,

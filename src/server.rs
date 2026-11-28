@@ -102,6 +102,7 @@ pub async fn run(
     let uptime_state = Arc::new(UptimeState {
         config: config_rwlock,
         history: history_map,
+        latest_results: std::sync::RwLock::new(std::collections::HashMap::new()),
         config_file_path: config_path.clone(), // Clone for UptimeState
         shutdown_events: shutdown_tx.clone(),
         updates,
@@ -147,6 +148,7 @@ pub async fn run(
     let listener = tokio::net::TcpListener::bind(address).await.map_err(|e| {
         crate::error::IronShieldError::Generic(format!("Failed to bind to address: {e}"))
     })?;
+    let metrics = crate::telemetry::start_uptime_metrics(&uptime_state);
     let monitor = start_monitoring(&uptime_state);
     let shutdown = cancel_token.clone();
     let result = axum::serve(listener, app.into_make_service())
@@ -156,6 +158,7 @@ pub async fn run(
         .await;
     shutdown.cancel();
     let _ = monitor.await;
+    let _ = metrics.await;
     if let Some(provider) = usage.0 {
         let _ = tokio::task::spawn_blocking(move || provider.shutdown()).await;
     }

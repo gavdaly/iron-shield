@@ -6,15 +6,16 @@ These inputs are required before the corresponding implementation phase can be c
 
 - [ ] Choose where Iron Shield runs and its service manager or deployment target.
 - [ ] Choose direct binding to the Nebula interface or a trusted proxy. If proxying, define the signed/asserted identity header, strip client-supplied forwarding headers, and block direct access.
-- [ ] Set the probe interval, deadline, global concurrency limit, history age/count, stale threshold, and idle-memory/page-response budget.
+- [x] Set initial monitoring defaults: 15-minute probe interval, 10-second deadline, 10 concurrent probes, 50 samples or seven days of history, and a stale threshold of twice the interval plus 10 seconds.
+- [ ] Revisit the defaults and idle-memory/page-response budget if deployment needs change.
 - [ ] Decide whether production settings writes stay enabled. If yes, specify overlay-only authentication and authorization before deployment.
 - [ ] Confirm the release policy: tags that publish GHCR images, expected image names, and who owns rollback.
 
 ## Monitoring and telemetry
 
 - [ ] Configure an OTLP/HTTP logs collector for site-open events by setting `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` to its full logs URL (for example, `http://localhost:4318/v1/logs`), or set `OTEL_EXPORTER_OTLP_ENDPOINT` to a base URL. Set `OTEL_EXPORTER_OTLP_LOGS_HEADERS` when the collector requires authentication. Restart Iron Shield after changing these variables.
-- Site-open events contain the dashboard and site names and a timestamp, but no site URL or request headers. Exports are best-effort and buffered; events can be lost during collector outages or abrupt shutdown. The existing `opentelemetry_endpoint` setting remains a separate, legacy JSON destination and is not an OTLP endpoint.
-- [ ] Provision an OTLP/HTTP metrics endpoint (including TLS and authentication policy).
+- Site-open events contain the dashboard and site names and a timestamp, but no site URL or request headers. Exports are best-effort and buffered; events can be lost during collector outages or abrupt shutdown. The separate `opentelemetry_endpoint` setting now sends OTLP/HTTP metrics, not legacy JSON.
+- [ ] Provision an OTLP/HTTP metrics endpoint and set `opentelemetry_endpoint` to its full URL, for example `http://localhost:4318/v1/metrics`. Use a local collector or proxy when authentication is needed; this exporter does not configure authentication headers.
 - [ ] Choose the Collector's downstream retention backend and dashboard/alert owner.
 - [ ] Provide a non-production Collector endpoint for contract and outage testing.
 - [ ] Supply a representative safe service fixture: monitored, launcher-only, and intentionally failing service.

@@ -4,27 +4,30 @@
     "opentelemetry_endpoint": null,
     "sites": [
         {
+            "id": "google",
             "name": "Google",
             "url": "https://www.google.com",
             "category": "Search",
             "tags": ["search", "web"],
-            "monitor_interval_secs": 5,
+            "monitor_interval_secs": 900,
             "disabled": false
         },
         {
+            "id": "invalid-site",
             "name": "Invalid Site",
             "url": "http://invalid.url.com",
             "category": "Test",
             "tags": ["test", "down"],
-            "monitor_interval_secs": 15,
+            "monitor_interval_secs": 900,
             "disabled": false
         },
         {
+            "id": "example",
             "name": "Example",
             "url": "https://example.com",
             "category": "Examples",
             "tags": ["example"],
-            "monitor_interval_secs": 30,
+            "monitor_interval_secs": 900,
             "disabled": true
         }
     ]

@@ -2,6 +2,7 @@
     aria-label="Status summary for {{ site.name }}"
     class="site-card {% for tag in site.tags %}{{ tag }}{% endfor %}"
     role="listitem"
+    data-site-id="{{ site.id }}"
     data-site-name="{{ site.name }}"
     data-tags="{% for tag in site.tags %}{{ tag }}{% if !loop.last %},{% endif %}{% endfor %}"
 >
@@ -29,12 +30,12 @@
         aria-live="polite"
         aria-atomic="true"
     >
-        <span class="uptime-history-placeholder">Loading history…</span>
+        <span class="uptime-history-placeholder">No history yet</span>
     </div>
     <div class="uptime" role="status" aria-live="polite" aria-atomic="true">
-        <span class="status-text">Loading</span>
+        <span class="status-text">Unknown</span>
         <div class="uptime-details">
-            <span class="uptime-percentage">Uptime {{ site.uptime_percentage }}%</span>
+            <span class="uptime-percentage">Uptime --</span>
             <span class="avg-response-time">Avg -- ms</span>
         </div>
     </div>

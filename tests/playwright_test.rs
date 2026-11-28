@@ -96,11 +96,13 @@ async fn test_config_loading() {
         "clock": "None",
         "sites": [
             {
+                "id": "google",
                 "name": "Google",
                 "url": "https://www.google.com",
                 "tags": ["search", "popular"]
             },
             {
+                "id": "github",
                 "name": "GitHub",
                 "url": "https://www.github.com",
                 "tags": ["development", "code"]
@@ -156,6 +158,7 @@ async fn integration_start_up() {
         "clock": "None",
         "sites": [
             {
+                "id": "google",
                 "name": "Google",
                 "url": "https://www.google.com",
                 "tags": ["search", "popular"]

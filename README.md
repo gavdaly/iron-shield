@@ -1,0 +1,138 @@
+# Iron Shield
+
+Iron Shield is a lightweight, self-hosted service launcher with live uptime
+monitoring, intended for home labs and small businesses. It gives a small team
+or household a fast start page for internal and external services, with the
+most recent availability visible at a glance. It is not intended as an
+enterprise monitoring or incident-response platform.
+
+The application is written in Rust with Axum, renders its initial page on the
+server, and bundles a small TypeScript frontend with esbuild. Configuration is
+kept in a JSON5 file and changes are watched while the application is running.
+
+## What it does today
+
+- Displays configured service links, grouped by category and filterable by tag.
+- Probes enabled services and retains a short in-memory uptime history.
+- Streams availability updates to the browser using Server-Sent Events.
+- Lets an operator update the JSON5 configuration from the dashboard.
+- Provides an icon endpoint and best-effort OpenTelemetry uptime metrics and
+  usage-event export.
+- Runs as a local process or a container on port `3000` by default.
+
+## Quick start
+
+Install the Rust toolchain named in `rust-toolchain.toml`, Node.js, and
+[`just`](https://github.com/casey/just). Then create a local configuration and
+start the dashboard:
+
+```sh
+cp config.example.json5 config.json5
+just run
+```
+
+Open <http://localhost:3000>. The optional positional arguments are the port
+and the configuration path:
+
+```sh
+cargo run -- 8080 path/to/config.json5
+```
+
+Do not commit `config.json5`; it may contain internal service URLs.
+
+## Configuration
+
+`config.example.json5` is the supported starting point. Each service has:
+
+- `id` — a unique, permanent identifier for the service. Use letters, numbers,
+  hyphens or underscores (up to 64 characters); keep it unchanged when editing
+  the name or URL. The settings editor creates IDs for new services.
+- `name` and `url` — the visible link.
+- `probe_url` — optional HTTP or HTTPS address to check; when omitted, the launch URL is checked.
+- `category` and `tags` — optional grouping and filtering metadata.
+- `monitor_interval_secs` — how often to check the service; the default is
+  900 seconds (15 minutes) and the minimum is 11 seconds. Checks time out after
+  10 seconds. Existing values below 11 seconds are clamped to 11 seconds by
+  the monitor; update them in the configuration before saving settings.
+- `disabled` — skips uptime monitoring while retaining the launcher link.
+
+The dashboard watches its configuration file for changes. Its settings editor
+therefore requires the mounted file to be writable.
+
+## OpenTelemetry
+
+Set `opentelemetry_endpoint` in the configuration or settings to the full
+OTLP/HTTP metrics URL, such as `http://localhost:4318/v1/metrics`. This setting
+previously sent application-specific JSON; it now sends OTLP protobuf metrics,
+so update any existing destination. The gauges `iron_shield.uptime` (1 for up,
+0 for down) and `iron_shield.probe.duration` (milliseconds for successful
+checks) carry dashboard and site names and service IDs, never service URLs. Disabled and
+not-yet-completed checks are omitted. Timestamps describe when the snapshot was
+exported, rather than the original probe time.
+
+The exporter uses a single worker and a bounded update channel; slow or failed
+exports do not block probes, and intermediate updates may be coalesced or lost.
+The cumulative `iron_shield.uptime.updates_coalesced` counter reports update
+signals skipped or combined into a newer snapshot; it resets at restart and is
+exported after the collector recovers. It does not count failed HTTP requests.
+Requests have a five-second timeout. Metrics are best effort and no retry or
+authentication headers are configured; use a local collector or proxy if needed.
+Site-open events use the separate OTLP logs exporter configured through
+`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` (full URL) or `OTEL_EXPORTER_OTLP_ENDPOINT`
+(base URL), with optional `OTEL_EXPORTER_OTLP_LOGS_HEADERS`.
+
+## Development
+
+| Command | Purpose |
+| --- | --- |
+| `just run` | Build frontend assets and serve the app locally. |
+| `just build` | Build frontend assets and compile the application. |
+| `just test` | Build frontend assets and run Rust tests. |
+| `just check` | Format, lint, and test everything, including browser-test dependencies. |
+| `just ci` | Fast, hermetic CI gate: formatting check, fast linting, and fast tests. |
+| `just test-browser` | Run the optional Playwright browser test lane. |
+
+For container development:
+
+```sh
+docker build -t iron-shield .
+docker run --rm -p 3000:3000 \
+  -v "$PWD/config.json5:/app/config.json5" \
+  iron-shield
+```
+
+## Project docs
+
+- [Development and container builds](docs/development.md)
+- [Implementation roadmap](docs/implementation-roadmap.md)
+- [Operator setup checklist](docs/human-setup-checklist.md)
+- [Architecture decisions](docs/adr/)
+- [Current terminology](CONTEXT.md)
+- [Near-term work](TODO.md)
+
+## Monitoring results
+
+A service is **Unknown** until its first completed check. Its result becomes
+**Stale** when it is older than twice the configured check interval plus the
+10-second probe timeout (30 minutes and 10 seconds with the default interval).
+Failures are classified as timeout, connection, HTTP status, or other, without
+storing raw error messages. Each sample records its completion time. In-memory
+history retains at most 50 entries and seven days; it resets when the server
+restarts. Uptime percentages use retained completed checks only.
+
+## Direction
+
+Iron Shield deliberately keeps monitoring state in memory and delegates
+long-term observability retention to an OpenTelemetry Collector. The planned
+work adds bounded monitoring, TOML parity, safer favicon handling, and optional
+Managed Nebula tag-based visibility. See the implementation roadmap for phase
+acceptance criteria and release gates.
+
+## Security notes
+
+Treat the dashboard configuration as sensitive operational data. Keep secrets
+in the deployment secret manager, not in JSON5/TOML files or Git. Do not
+expose the settings editor publicly. Planned network visibility features are
+defence in depth; access to the underlying services must remain enforced by
+Nebula and each service itself.
+
