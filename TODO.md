@@ -12,8 +12,6 @@ See the implementation roadmap for phase details and acceptance criteria.
 - [x] Current JSON5 launcher, in-memory uptime history, SSE updates, settings
   editing, and basic usage telemetry.
 
-## Next: monitoring core
-
 - [x] Add stable, validated service IDs across configuration, monitoring,
   settings, browser updates, and metrics.
 - [x] Distinguish the launch URL from an optional probe target while preserving
