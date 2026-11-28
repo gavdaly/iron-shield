@@ -158,6 +158,7 @@ fn create_test_uptime_state(config_file_path: PathBuf) -> Arc<UptimeState> {
     Arc::new(UptimeState {
         config: Arc::new(RwLock::new(config)), // Use std::sync::RwLock
         history: Arc::new(RwLock::new(std::collections::HashMap::new())),
+        latest_results: std::sync::RwLock::new(std::collections::HashMap::new()),
         config_file_path,
         shutdown_events,
         updates: broadcast::channel(32).0,

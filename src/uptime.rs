@@ -1,5 +1,4 @@
 use crate::config::Config;
-use crate::telemetry::{self, telemetry_destination};
 use axum::{extract::State, response::Sse};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -13,6 +12,8 @@ use tracing::{debug, error, info, warn};
 
 /// Maximum number of historical uptime entries retained per site.
 pub const MAX_HISTORY_ENTRIES: usize = 50;
+/// Retain at most seven days of in-memory check history.
+pub const MAX_HISTORY_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// Represents the uptime status of a monitored website
 ///
@@ -36,11 +37,17 @@ pub const MAX_HISTORY_ENTRIES: usize = 50;
 ///     UptimeStatus::Down => println!("Site is down"),
 ///     UptimeStatus::Loading => println!("Checking site status..."),
 ///     UptimeStatus::Disabled => println!("Monitoring paused"),
+///     UptimeStatus::Unknown => println!("Awaiting first result"),
+///     UptimeStatus::Stale => println!("Result is stale"),
 /// }
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UptimeStatus {
+    /// No completed probe is available.
+    Unknown,
+    /// The most recent result is older than the freshness limit.
+    Stale,
     /// The site is responding successfully
     Up,
     /// The site is not responding or returning error status codes
@@ -78,14 +85,20 @@ pub enum UptimeStatus {
 ///     timestamp: 1234567890,
 ///     history: vec![
 ///         HistoryEntry {
+///             timestamp: 1234567890,
+///             failure: None,
 ///             status: UptimeStatus::Up,
 ///             response_time_ms: Some(150),
 ///         },
 ///         HistoryEntry {
+///             timestamp: 1234567890,
+///             failure: None,
 ///             status: UptimeStatus::Up,
 ///             response_time_ms: Some(160),
 ///         },
 ///         HistoryEntry {
+///             timestamp: 1234567890,
+///             failure: None,
 ///             status: UptimeStatus::Down,
 ///             response_time_ms: None,
 ///         },
@@ -97,8 +110,21 @@ pub enum UptimeStatus {
 ///
 /// println!("Site {} has {}% uptime", history.site_id, history.uptime_percentage);
 /// ```
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeFailure {
+    Timeout,
+    Connection,
+    HttpStatus,
+    Other,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HistoryEntry {
+    /// Unix timestamp when the check completed (or the state changed).
+    pub timestamp: u64,
+    /// Bounded failure category, when the check failed.
+    pub failure: Option<ProbeFailure>,
     /// Recorded status for this check
     pub status: UptimeStatus,
     /// Optional response time in milliseconds (only present for completed checks)
@@ -126,6 +152,7 @@ pub struct UptimeHistory {
 /// Result of a single uptime probe with the measured response time.
 #[derive(Debug, Clone, Copy)]
 struct SiteCheckResult {
+    failure: Option<ProbeFailure>,
     status: UptimeStatus,
     response_time_ms: Option<u64>,
 }
@@ -165,6 +192,7 @@ struct SiteCheckResult {
 /// let uptime_state = UptimeState {
 ///     config,
 ///     history,
+///     latest_results: RwLock::new(HashMap::new()),
 ///     config_file_path: PathBuf::from("config.json5"),
 ///     shutdown_events,
 ///     updates,
@@ -176,6 +204,8 @@ pub struct UptimeState {
     pub config: Arc<RwLock<Config>>,
     /// Thread-safe map of site histories (`site_id` -> `VecDeque` of `UptimeStatus`)
     pub history: Arc<RwLock<HashMap<String, VecDeque<HistoryEntry>>>>,
+    /// Most recent completed result, retained separately from the history window.
+    pub latest_results: RwLock<HashMap<String, HistoryEntry>>,
     /// Path to the configuration file for reloading purposes
     pub config_file_path: std::path::PathBuf,
     /// Broadcast channel used to notify connected SSE clients about shutdowns
@@ -191,7 +221,10 @@ pub struct UptimeState {
 /// This helper clones the per-site history map so other tasks are not blocked while
 /// telemetry payloads are being built.
 pub fn snapshot_current_histories(state: &UptimeState) -> Vec<UptimeHistory> {
-    let history_guard = match state.history.read() {
+    let Ok(config_guard) = state.config.read() else {
+        return Vec::new();
+    };
+    let mut history_guard = match state.history.write() {
         Ok(guard) => guard,
         Err(err) => {
             error!("Failed to acquire history read lock for snapshot: {err}");
@@ -199,14 +232,48 @@ pub fn snapshot_current_histories(state: &UptimeState) -> Vec<UptimeHistory> {
         }
     };
 
+    let Ok(mut latest_results) = state.latest_results.write() else {
+        return Vec::new();
+    };
+    latest_results.retain(|name, _| config_guard.sites.iter().any(|site| site.name == *name));
     history_guard
-        .iter()
+        .iter_mut()
         .map(|(site_name, history)| {
+            if let Some(last) = history
+                .iter()
+                .rev()
+                .find(|entry| matches!(entry.status, UptimeStatus::Up | UptimeStatus::Down))
+            {
+                latest_results.insert(site_name.clone(), last.clone());
+            }
+            trim_history(history, unix_now());
             let uptime_percentage = calculate_uptime_percentage(history);
             let (status, response_time_ms) = history
                 .back()
-                .map_or((UptimeStatus::Loading, None), |entry| {
+                .map_or((UptimeStatus::Unknown, None), |entry| {
                     (entry.status, entry.response_time_ms)
+                });
+            let status = config_guard
+                .sites
+                .iter()
+                .find(|site| site.name == *site_name)
+                .map_or(status, |site| {
+                    if site.disabled {
+                        UptimeStatus::Disabled
+                    } else if let Some(last) = latest_results.get(site_name) {
+                        let limit = site
+                            .monitor_interval_secs
+                            .max(crate::config::MIN_MONITOR_INTERVAL_SECS)
+                            .saturating_mul(2)
+                            .saturating_add(10);
+                        if unix_now().saturating_sub(last.timestamp) > limit {
+                            UptimeStatus::Stale
+                        } else {
+                            last.status
+                        }
+                    } else {
+                        UptimeStatus::Unknown
+                    }
                 });
             create_uptime_history(
                 site_name,
@@ -233,6 +300,7 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
     // Create a channel to send updates from the checker task
     let tx = state.updates.clone();
     let shutdown_token = state.shutdown_token.clone();
+    let snapshot_state = Arc::clone(state);
 
     {
         if let Ok(config_guard) = config.read() {
@@ -258,7 +326,6 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
 
     // Spawn a task to periodically check sites and send updates
     let shutdown_token_for_task = shutdown_token.clone();
-    let telemetry_state = Arc::clone(state);
     tokio::spawn(async move {
         info!("Starting uptime monitoring service");
 
@@ -266,6 +333,7 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
         let mut last_check_times: HashMap<String, Instant> = HashMap::new();
         let mut tasks = tokio::task::JoinSet::new();
         let mut in_flight = HashMap::new();
+        let mut last_visible = HashMap::new();
 
         loop {
             tokio::select! {
@@ -282,19 +350,22 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
                         }
                     };
                     in_flight.remove(&id);
-                    if let Some((endpoint, dashboard_name)) = telemetry_destination(&telemetry_state) {
-                        let state_for_snapshot = Arc::clone(&telemetry_state);
-                        tokio::spawn(async move {
-                            if let Err(err) = telemetry::send_uptime_snapshot(state_for_snapshot, dashboard_name, endpoint).await {
-                                warn!("Failed to send telemetry snapshot after uptime check: {err}");
-                            }
-                        });
-                    }
                     continue;
                 }
                 _ = ticker.tick() => {}
             }
 
+            let snapshot = snapshot_current_histories(&snapshot_state);
+            let changed: Vec<_> = snapshot
+                .into_iter()
+                .filter(|item| {
+                    last_visible.insert(item.site_id.clone(), (item.status, item.history.len()))
+                        != Some((item.status, item.history.len()))
+                })
+                .collect();
+            if !changed.is_empty() {
+                let _ = tx.send(changed);
+            }
             let now = Instant::now();
 
             let sites_snapshot = {
@@ -329,7 +400,7 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
                         last_check_times.remove(&site.name);
                         let last_status = site_history.back().map(|entry| entry.status);
                         if last_status != Some(UptimeStatus::Disabled) {
-                            apply_final_status(site_history, UptimeStatus::Disabled, None);
+                            apply_final_status(site_history, UptimeStatus::Disabled, None, None);
                             let uptime_percentage = calculate_uptime_percentage(site_history);
                             updates.push(create_uptime_history(
                                 &site.name,
@@ -389,6 +460,8 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
                         .entry(site.name.clone())
                         .or_insert_with(VecDeque::new);
                     site_history.push_back(HistoryEntry {
+                        timestamp: unix_now(),
+                        failure: None,
                         status: UptimeStatus::Loading,
                         response_time_ms: None,
                     });
@@ -430,6 +503,7 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
                     let SiteCheckResult {
                         status,
                         response_time_ms,
+                        failure,
                     } = check_site_status(&client, &url).await;
                     if !config.read().is_ok_and(|config| {
                         config.sites.iter().any(|site| {
@@ -453,7 +527,7 @@ pub fn start_monitoring(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()>
                         let site_history = history_guard
                             .entry(site_name.clone())
                             .or_insert_with(VecDeque::new);
-                        apply_final_status(site_history, status, response_time_ms);
+                        apply_final_status(site_history, status, response_time_ms, failure);
                     }
 
                     {
@@ -573,7 +647,10 @@ pub fn calculate_uptime_percentage(site_history: &VecDeque<HistoryEntry>) -> f64
             UptimeStatus::Down => {
                 completed_checks += 1;
             }
-            UptimeStatus::Loading | UptimeStatus::Disabled => {}
+            UptimeStatus::Loading
+            | UptimeStatus::Disabled
+            | UptimeStatus::Unknown
+            | UptimeStatus::Stale => {}
         }
     }
 
@@ -634,12 +711,15 @@ fn apply_final_status(
     site_history: &mut VecDeque<HistoryEntry>,
     final_status: UptimeStatus,
     response_time_ms: Option<u64>,
+    failure: Option<ProbeFailure>,
 ) {
     let mut replaced = false;
 
     if let Some(last) = site_history.back_mut() {
         if last.status == UptimeStatus::Loading {
             *last = HistoryEntry {
+                timestamp: unix_now(),
+                failure,
                 status: final_status,
                 response_time_ms,
             };
@@ -649,12 +729,32 @@ fn apply_final_status(
 
     if !replaced {
         site_history.push_back(HistoryEntry {
+            timestamp: unix_now(),
+            failure,
             status: final_status,
             response_time_ms,
         });
         if site_history.len() > MAX_HISTORY_ENTRIES {
             site_history.pop_front();
         }
+    }
+    trim_history(site_history, unix_now());
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn trim_history(history: &mut VecDeque<HistoryEntry>, now: u64) {
+    while history
+        .front()
+        .is_some_and(|entry| now.saturating_sub(entry.timestamp) > MAX_HISTORY_AGE_SECS)
+        || history.len() > MAX_HISTORY_ENTRIES
+    {
+        history.pop_front();
     }
 }
 
@@ -680,7 +780,7 @@ fn apply_final_status(
 async fn check_site_status(client: &reqwest::Client, url: &str) -> SiteCheckResult {
     debug!("Checking site status: {url}");
     let start = Instant::now();
-    let status = match client
+    let (status, failure) = match client
         .head(url)
         .timeout(std::time::Duration::from_secs(10))
         .send()
@@ -690,15 +790,22 @@ async fn check_site_status(client: &reqwest::Client, url: &str) -> SiteCheckResu
             let status = response.status();
             if status.is_success() {
                 debug!("Site {url} is UP: status {status}");
-                UptimeStatus::Up
+                (UptimeStatus::Up, None)
             } else {
                 debug!("Site {url} is DOWN: status {status}");
-                UptimeStatus::Down
+                (UptimeStatus::Down, Some(ProbeFailure::HttpStatus))
             }
         }
         Err(e) => {
             debug!("Site {url} is DOWN: error {e}");
-            UptimeStatus::Down
+            let failure = if e.is_timeout() {
+                ProbeFailure::Timeout
+            } else if e.is_connect() {
+                ProbeFailure::Connection
+            } else {
+                ProbeFailure::Other
+            };
+            (UptimeStatus::Down, Some(failure))
         }
     };
 
@@ -706,6 +813,7 @@ async fn check_site_status(client: &reqwest::Client, url: &str) -> SiteCheckResu
         .then(|| start.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
 
     SiteCheckResult {
+        failure,
         status,
         response_time_ms,
     }
@@ -717,6 +825,83 @@ mod tests {
     use crate::config::Config;
     use std::collections::VecDeque;
     use std::sync::{Arc, RwLock};
+
+    #[test]
+    fn freshness_and_history_retention_are_bounded() {
+        let now = unix_now();
+        let entry = |timestamp| HistoryEntry {
+            timestamp,
+            failure: None,
+            status: UptimeStatus::Up,
+            response_time_ms: Some(1),
+        };
+        let site = crate::config::Site {
+            name: "site".into(),
+            url: "http://localhost".into(),
+            category: String::new(),
+            tags: vec![],
+            monitor_interval_secs: 900,
+            disabled: false,
+            uptime_percentage: 0.0,
+        };
+        let state = UptimeState {
+            config: Arc::new(RwLock::new(Config {
+                sites: vec![site],
+                ..Config::default()
+            })),
+            history: Arc::new(RwLock::new(HashMap::from([(
+                "site".into(),
+                VecDeque::new(),
+            )]))),
+            latest_results: RwLock::new(HashMap::new()),
+            config_file_path: std::path::PathBuf::new(),
+            shutdown_events: tokio::sync::broadcast::channel(1).0,
+            updates: tokio::sync::broadcast::channel(1).0,
+            shutdown_token: CancellationToken::new(),
+        };
+        assert_eq!(
+            snapshot_current_histories(&state)[0].status,
+            UptimeStatus::Unknown
+        );
+        state
+            .history
+            .write()
+            .unwrap()
+            .get_mut("site")
+            .unwrap()
+            .push_back(entry(now - 1811));
+        assert_eq!(
+            snapshot_current_histories(&state)[0].status,
+            UptimeStatus::Stale
+        );
+        state
+            .history
+            .write()
+            .unwrap()
+            .get_mut("site")
+            .unwrap()
+            .push_back(entry(now));
+        assert_eq!(
+            snapshot_current_histories(&state)[0].status,
+            UptimeStatus::Up
+        );
+        let mut samples = VecDeque::from(vec![entry(now); MAX_HISTORY_ENTRIES + 1]);
+        samples.push_front(entry(now - MAX_HISTORY_AGE_SECS - 1));
+        trim_history(&mut samples, now);
+        assert_eq!(samples.len(), MAX_HISTORY_ENTRIES);
+        assert!(samples.iter().all(|sample| sample.timestamp == now));
+        state.history.write().unwrap().insert(
+            "site".into(),
+            VecDeque::from([entry(now - MAX_HISTORY_AGE_SECS - 1)]),
+        );
+        let snapshot = snapshot_current_histories(&state);
+        assert!(snapshot[0].history.is_empty());
+        assert_eq!(snapshot[0].status, UptimeStatus::Stale);
+        assert_eq!(
+            snapshot_current_histories(&state)[0].status,
+            UptimeStatus::Stale
+        );
+    }
 
     #[tokio::test]
     async fn monitoring_continues_without_clients_and_clients_do_not_start_probes() {
@@ -767,6 +952,7 @@ mod tests {
                 ..Config::default()
             })),
             history: Arc::new(RwLock::new(HashMap::new())),
+            latest_results: RwLock::new(HashMap::new()),
             config_file_path: std::path::PathBuf::new(),
             shutdown_events: tokio::sync::broadcast::channel(1).0,
             updates: tokio::sync::broadcast::channel(32).0,
@@ -832,6 +1018,8 @@ mod tests {
         statuses
             .iter()
             .map(|status| HistoryEntry {
+                timestamp: unix_now(),
+                failure: None,
                 status: *status,
                 response_time_ms: None,
             })
@@ -926,14 +1114,20 @@ mod tests {
     fn test_create_uptime_history() {
         let history = VecDeque::from([
             HistoryEntry {
+                timestamp: unix_now(),
+                failure: None,
                 status: UptimeStatus::Up,
                 response_time_ms: Some(100),
             },
             HistoryEntry {
+                timestamp: unix_now(),
+                failure: None,
                 status: UptimeStatus::Down,
                 response_time_ms: None,
             },
             HistoryEntry {
+                timestamp: unix_now(),
+                failure: None,
                 status: UptimeStatus::Loading,
                 response_time_ms: None,
             },
@@ -949,14 +1143,20 @@ mod tests {
             uptime_history.history,
             vec![
                 HistoryEntry {
+                    timestamp: unix_now(),
+                    failure: None,
                     status: UptimeStatus::Up,
                     response_time_ms: Some(100),
                 },
                 HistoryEntry {
+                    timestamp: unix_now(),
+                    failure: None,
                     status: UptimeStatus::Down,
                     response_time_ms: None,
                 },
                 HistoryEntry {
+                    timestamp: unix_now(),
+                    failure: None,
                     status: UptimeStatus::Loading,
                     response_time_ms: None,
                 }
@@ -978,25 +1178,33 @@ mod tests {
     fn test_apply_final_status_replaces_loading() {
         let mut history = VecDeque::from([
             HistoryEntry {
+                timestamp: unix_now(),
+                failure: None,
                 status: UptimeStatus::Up,
                 response_time_ms: Some(80),
             },
             HistoryEntry {
+                timestamp: unix_now(),
+                failure: None,
                 status: UptimeStatus::Loading,
                 response_time_ms: None,
             },
         ]);
 
-        apply_final_status(&mut history, UptimeStatus::Down, Some(150));
+        apply_final_status(&mut history, UptimeStatus::Down, Some(150), None);
 
         assert_eq!(
             history,
             VecDeque::from([
                 HistoryEntry {
+                    timestamp: unix_now(),
+                    failure: None,
                     status: UptimeStatus::Up,
                     response_time_ms: Some(80),
                 },
                 HistoryEntry {
+                    timestamp: unix_now(),
+                    failure: None,
                     status: UptimeStatus::Down,
                     response_time_ms: Some(150),
                 }
@@ -1008,18 +1216,22 @@ mod tests {
     fn test_apply_final_status_enforces_capacity() {
         let mut history = VecDeque::from(vec![
             HistoryEntry {
+                timestamp: unix_now(),
+                failure: None,
                 status: UptimeStatus::Up,
                 response_time_ms: None,
             };
             MAX_HISTORY_ENTRIES
         ]);
 
-        apply_final_status(&mut history, UptimeStatus::Down, Some(200));
+        apply_final_status(&mut history, UptimeStatus::Down, Some(200), None);
 
         assert_eq!(history.len(), MAX_HISTORY_ENTRIES);
         assert_eq!(
             history.back(),
             Some(&HistoryEntry {
+                timestamp: unix_now(),
+                failure: None,
                 status: UptimeStatus::Down,
                 response_time_ms: Some(200),
             })
@@ -1046,6 +1258,7 @@ mod tests {
         let uptime_state = UptimeState {
             config,
             history,
+            latest_results: RwLock::new(HashMap::new()),
             config_file_path,
             shutdown_events,
             updates: tokio::sync::broadcast::channel(32).0,
@@ -1071,11 +1284,24 @@ mod tests {
 
         let up = check_site_status(&client, &format!("http://{address}/up")).await;
         assert_eq!(up.status, UptimeStatus::Up);
+        assert_eq!(up.failure, None);
         assert!(up.response_time_ms.is_some());
 
         let down = check_site_status(&client, &format!("http://{address}/down")).await;
         assert_eq!(down.status, UptimeStatus::Down);
+        assert_eq!(down.failure, Some(ProbeFailure::HttpStatus));
         assert_eq!(down.response_time_ms, None);
+        let mut history = VecDeque::new();
+        apply_final_status(
+            &mut history,
+            down.status,
+            down.response_time_ms,
+            down.failure,
+        );
+        assert_eq!(
+            history.back().unwrap().failure,
+            Some(ProbeFailure::HttpStatus)
+        );
         server.abort();
     }
 
@@ -1101,14 +1327,20 @@ mod tests {
             timestamp: 1_234_567_890, // Using underscores for readability
             history: vec![
                 HistoryEntry {
+                    timestamp: unix_now(),
+                    failure: None,
                     status: UptimeStatus::Up,
                     response_time_ms: Some(80),
                 },
                 HistoryEntry {
+                    timestamp: unix_now(),
+                    failure: None,
                     status: UptimeStatus::Down,
                     response_time_ms: None,
                 },
                 HistoryEntry {
+                    timestamp: unix_now(),
+                    failure: None,
                     status: UptimeStatus::Loading,
                     response_time_ms: None,
                 },

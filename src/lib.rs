@@ -108,7 +108,7 @@ pub mod settings;
 
 /// Telemetry helpers
 ///
-/// Provides utilities for shipping uptime snapshots to external collectors so the
+/// Provides utilities for shipping uptime metrics to external collectors so the
 /// dashboard can maintain a long-term history outside of the local runtime.
 pub mod telemetry;
 

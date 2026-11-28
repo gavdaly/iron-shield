@@ -29,11 +29,11 @@ url = "2.4"
 http-body-util = "0.1"
 opentelemetry = "0.33"
 opentelemetry_sdk = "0.33"
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "metrics", "logs"] }
+prost = "0.14"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["logs", "http-proto", "reqwest-blocking-client"] }
 
 [dev-dependencies]
 reqwest = "0.13.5"
 tokio-test = "0.4"
 tempfile = "3.3"
-opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "logs"] }
-prost = "0.14"

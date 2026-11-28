@@ -89,6 +89,7 @@
 }
 
 .uptime.unknown,
+.uptime.stale,
 .uptime.loading {
     background: var(--color-warning-bg);
     color: var(--color-warning);

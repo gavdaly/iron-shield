@@ -1,5 +1,4 @@
-use crate::error::Result;
-use crate::uptime::{snapshot_current_histories, UptimeState};
+use crate::uptime::{snapshot_current_histories, UptimeState, UptimeStatus};
 use axum::{
     extract::{Extension, Json, State},
     http::StatusCode,
@@ -7,9 +6,10 @@ use axum::{
 };
 use opentelemetry::logs::{LogRecord, Logger, LoggerProvider};
 use opentelemetry_sdk::logs::SdkLoggerProvider;
+use prost::Message;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tracing::{debug, warn};
+use tracing::warn;
 
 #[derive(Clone, Default)]
 pub struct UsageTelemetry(pub Option<SdkLoggerProvider>);
@@ -56,79 +56,184 @@ pub struct SiteClickEvent {
     pub site_name: String,
 }
 
-#[derive(Serialize)]
-struct ClickTelemetryPayload {
-    dashboard_name: String,
-    generated_at: u64,
-    site_name: String,
-    event: &'static str,
+/// Start one exporter. The existing bounded broadcast channel coalesces updates
+/// when a slow collector cannot keep up; probes never wait on the collector.
+#[must_use]
+pub fn start_uptime_metrics(state: &Arc<UptimeState>) -> tokio::task::JoinHandle<()> {
+    let state = Arc::clone(state);
+    let mut updates = state.updates.subscribe();
+    tokio::spawn(async move {
+        let client = reqwest::Client::new();
+        let started = unix_time_nanos();
+        let mut coalesced = 0_u64;
+        loop {
+            tokio::select! {
+                () = state.shutdown_token.cancelled() => break,
+                update = updates.recv() => {
+                    let mut received = 0_u64;
+                    let mut skipped = 0_u64;
+                    match update {
+                        Ok(_) => received += 1,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => skipped += count,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                    loop {
+                        match updates.try_recv() {
+                            Ok(_) => received = received.saturating_add(1),
+                            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(count)) => skipped = skipped.saturating_add(count),
+                            Err(tokio::sync::broadcast::error::TryRecvError::Empty | tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+                        }
+                    }
+                    // One received signal is represented by the snapshot; the rest are coalesced.
+                    let dropped = skipped.saturating_add(received.saturating_sub(1));
+                    coalesced = coalesced.saturating_add(dropped);
+                    if dropped > 0 {
+                        warn!(dropped, coalesced, "Uptime metric updates coalesced");
+                    }
+                    let Some((endpoint, dashboard)) = telemetry_destination(&state) else { continue };
+                    let Some(payload) = uptime_metrics_payload(&state, &dashboard, coalesced, started) else { continue };
+                    let request = client.post(endpoint)
+                        .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
+                        .timeout(std::time::Duration::from_secs(5))
+                        .body(payload.encode_to_vec()).send();
+                    tokio::select! {
+                        () = state.shutdown_token.cancelled() => break,
+                        result = request => match result.and_then(reqwest::Response::error_for_status) {
+                            Ok(_) => {},
+                            Err(err) => warn!("Failed to export uptime metrics: {err}"),
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
-/// Payload delivered to the OpenTelemetry collector endpoint.
-#[derive(Serialize)]
-struct UptimeTelemetryPayload {
-    /// Dashboard name to make it easier to identify the sender.
-    dashboard_name: String,
-    /// Unix timestamp indicating when the payload was generated.
-    generated_at: u64,
-    /// Latest status for each monitored site.
-    uptime: Vec<TelemetrySiteStatus>,
+fn unix_time_nanos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+        })
 }
 
-#[derive(Serialize)]
-struct TelemetrySiteStatus {
-    site_id: String,
-    status: crate::uptime::UptimeStatus,
-    timestamp: u64,
-    response_time_ms: Option<u64>,
-}
-
-/// Push the latest uptime snapshot to the configured endpoint.
-///
-/// This function is meant to be called on a best-effort basis, so callers should
-/// handle errors gracefully and avoid blocking user flows when the endpoint is
-/// unreachable.
-///
-/// # Errors
-///
-/// Returns an error if the HTTP request cannot be sent or if the endpoint responds
-/// with a non-success status code.
-pub async fn send_uptime_snapshot(
-    state: Arc<UptimeState>,
-    dashboard_name: String,
-    endpoint: String,
-) -> Result<()> {
-    if endpoint.trim().is_empty() {
-        return Ok(());
-    }
-
-    let snapshot = snapshot_current_histories(&state);
-
-    if snapshot.is_empty() {
-        debug!("No uptime history available; skipping telemetry payload");
-    }
-
-    let payload = UptimeTelemetryPayload {
-        dashboard_name,
-        generated_at: current_timestamp(),
-        uptime: snapshot
-            .into_iter()
-            .filter(|history| {
-                !matches!(
-                    history.status,
-                    crate::uptime::UptimeStatus::Loading | crate::uptime::UptimeStatus::Disabled
-                )
-            })
-            .map(|history| TelemetrySiteStatus {
-                site_id: history.site_id,
-                status: history.status,
-                timestamp: history.timestamp,
-                response_time_ms: history.response_time_ms,
-            })
-            .collect(),
+#[allow(clippy::too_many_lines)]
+fn uptime_metrics_payload(
+    state: &UptimeState,
+    dashboard: &str,
+    coalesced: u64,
+    started: u64,
+) -> Option<opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest> {
+    use opentelemetry_proto::tonic::{
+        collector::metrics::v1::ExportMetricsServiceRequest,
+        common::v1::{any_value, AnyValue, KeyValue},
+        metrics::v1::{
+            metric, number_data_point, AggregationTemporality, Gauge, Metric, NumberDataPoint,
+            ResourceMetrics, ScopeMetrics, Sum,
+        },
     };
-
-    post_telemetry(&endpoint, &payload).await
+    let config = state.config.read().ok()?.clone();
+    let now = unix_time_nanos();
+    let mut availability = Vec::new();
+    let mut latency = Vec::new();
+    for history in snapshot_current_histories(state) {
+        if !config
+            .sites
+            .iter()
+            .any(|site| site.name == history.site_id && !site.disabled)
+        {
+            continue;
+        }
+        let value = match history.status {
+            UptimeStatus::Up => 1,
+            UptimeStatus::Down => 0,
+            UptimeStatus::Loading
+            | UptimeStatus::Disabled
+            | UptimeStatus::Unknown
+            | UptimeStatus::Stale => continue,
+        };
+        let attribute = |key: &str, value: &str| KeyValue {
+            key: key.into(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::StringValue(value.into())),
+            }),
+            ..Default::default()
+        };
+        let point = |value| NumberDataPoint {
+            attributes: vec![
+                attribute("dashboard.name", dashboard),
+                attribute("site.name", &history.site_id),
+            ],
+            time_unix_nano: now,
+            value: Some(number_data_point::Value::AsInt(value)),
+            ..Default::default()
+        };
+        availability.push(point(value));
+        if let Some(ms) = history
+            .response_time_ms
+            .and_then(|ms| i64::try_from(ms).ok())
+        {
+            latency.push(point(ms));
+        }
+    }
+    let metric = |name: &str, description: &str, unit: &str, data_points| Metric {
+        name: name.into(),
+        description: description.into(),
+        unit: unit.into(),
+        data: Some(metric::Data::Gauge(Gauge { data_points })),
+        ..Default::default()
+    };
+    let mut metrics = Vec::new();
+    if !availability.is_empty() {
+        metrics.push(metric(
+            "iron_shield.uptime",
+            "Most recent service probe: 1 is up, 0 is down",
+            "1",
+            availability,
+        ));
+    }
+    if !latency.is_empty() {
+        metrics.push(metric(
+            "iron_shield.probe.duration",
+            "Most recent successful probe duration",
+            "ms",
+            latency,
+        ));
+    }
+    metrics.push(Metric {
+        name: "iron_shield.uptime.updates_coalesced".into(),
+        description: "Monitoring update signals combined or skipped by the metrics exporter".into(),
+        unit: "{update}".into(),
+        data: Some(metric::Data::Sum(Sum {
+            data_points: vec![NumberDataPoint {
+                attributes: vec![KeyValue {
+                    key: "dashboard.name".into(),
+                    value: Some(AnyValue {
+                        value: Some(any_value::Value::StringValue(dashboard.into())),
+                    }),
+                    ..Default::default()
+                }],
+                start_time_unix_nano: started,
+                time_unix_nano: now,
+                value: Some(number_data_point::Value::AsInt(
+                    i64::try_from(coalesced).unwrap_or(i64::MAX),
+                )),
+                ..Default::default()
+            }],
+            aggregation_temporality: AggregationTemporality::Cumulative.into(),
+            is_monotonic: true,
+        })),
+        ..Default::default()
+    });
+    Some(ExportMetricsServiceRequest {
+        resource_metrics: vec![ResourceMetrics {
+            scope_metrics: vec![ScopeMetrics {
+                metrics,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    })
 }
 
 /// Receive click tracking events from the frontend and forward them to the telemetry collector.
@@ -157,21 +262,6 @@ pub async fn track_site_click(
         }
     }
 
-    if let Some((endpoint, dashboard_name)) = telemetry_destination(&state) {
-        tokio::spawn(async move {
-            let telemetry_payload = ClickTelemetryPayload {
-                dashboard_name,
-                generated_at: current_timestamp(),
-                site_name: payload.site_name,
-                event: "site_opened",
-            };
-
-            if let Err(err) = post_telemetry(&endpoint, &telemetry_payload).await {
-                warn!("Failed to send click telemetry: {err}");
-            }
-        });
-    }
-
     StatusCode::ACCEPTED.into_response()
 }
 
@@ -183,32 +273,6 @@ pub fn telemetry_destination(state: &Arc<UptimeState>) -> Option<(String, String
         return None;
     }
     Some((endpoint, config_guard.site_name.clone()))
-}
-
-async fn post_telemetry(endpoint: &str, payload: &impl Serialize) -> Result<()> {
-    let client = reqwest::Client::new();
-    let response = client
-        .post(endpoint)
-        .timeout(std::time::Duration::from_secs(5))
-        .json(payload)
-        .send()
-        .await
-        .map_err(|err| {
-            crate::error::IronShieldError::Generic(format!("Failed to send telemetry: {err}"))
-        })?;
-
-    response.error_for_status().map(|_| ()).map_err(|err| {
-        crate::error::IronShieldError::Generic(format!(
-            "Telemetry endpoint responded with error status: {err}"
-        ))
-    })
-}
-
-fn current_timestamp() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 #[cfg(test)]
@@ -276,75 +340,244 @@ mod tests {
                 && format!("{:?}", attribute.value).contains("Dashboard")));
         server.abort();
     }
+    fn metrics_state(endpoint: String) -> Arc<UptimeState> {
+        use crate::uptime::HistoryEntry;
+        use std::collections::VecDeque;
+        let mut config: crate::config::Config = json5::from_str(
+            r#"{
+            site_name: "Test dashboard", sites: [
+                { name: "Up", url: "https://example.com", tags: [] },
+                { name: "Down", url: "https://example.org", tags: [] },
+                { name: "Paused", url: "https://example.net", tags: [], disabled: true }
+            ]
+        }"#,
+        )
+        .unwrap();
+        config.opentelemetry_endpoint = Some(endpoint);
+        let mut history = HashMap::new();
+        for (name, status, response_time_ms) in [
+            ("Up", UptimeStatus::Up, Some(42)),
+            ("Down", UptimeStatus::Down, None),
+            ("Paused", UptimeStatus::Up, Some(3)),
+        ] {
+            history.insert(
+                name.to_string(),
+                VecDeque::from([HistoryEntry {
+                    timestamp: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs(),
+                    failure: None,
+                    status,
+                    response_time_ms,
+                }]),
+            );
+        }
+        Arc::new(UptimeState {
+            config: Arc::new(RwLock::new(config)),
+            history: Arc::new(RwLock::new(history)),
+            latest_results: std::sync::RwLock::new(std::collections::HashMap::new()),
+            config_file_path: PathBuf::new(),
+            shutdown_events: broadcast::channel(1).0,
+            updates: broadcast::channel(2).0,
+            shutdown_token: CancellationToken::new(),
+        })
+    }
 
     #[tokio::test]
-    async fn configured_click_sends_only_usage_details() {
+    async fn uptime_is_exported_as_otlp_metrics_protobuf() {
+        use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+        use opentelemetry_proto::tonic::metrics::v1::{metric::Data, number_data_point::Value};
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let collector = Router::new().route(
-            "/",
-            post(move |Json(body): Json<serde_json::Value>| {
+            "/v1/metrics",
+            post(
+                move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                    let sender = sender.clone();
+                    async move {
+                        sender.send((headers, body)).unwrap();
+                        StatusCode::OK
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+        let state = metrics_state(format!("http://{address}/v1/metrics"));
+        let worker = start_uptime_metrics(&state);
+        state.updates.send(vec![]).unwrap();
+        let (headers, bytes) = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            headers[axum::http::header::CONTENT_TYPE],
+            "application/x-protobuf"
+        );
+        let request = ExportMetricsServiceRequest::decode(bytes).unwrap();
+        let metrics = &request.resource_metrics[0].scope_metrics[0].metrics;
+        assert_eq!(metrics.len(), 3);
+        let uptime = metrics
+            .iter()
+            .find(|m| m.name == "iron_shield.uptime")
+            .unwrap();
+        let Some(Data::Gauge(gauge)) = &uptime.data else {
+            panic!("expected gauge")
+        };
+        assert_eq!(gauge.data_points.len(), 2);
+        for point in &gauge.data_points {
+            assert_ne!(point.time_unix_nano, 0);
+            let name = point
+                .attributes
+                .iter()
+                .find(|a| a.key == "site.name")
+                .unwrap();
+            let name = format!("{:?}", name.value);
+            if name.contains("Up") {
+                assert_eq!(point.value, Some(Value::AsInt(1)));
+            } else {
+                assert!(name.contains("Down"));
+                assert_eq!(point.value, Some(Value::AsInt(0)));
+            }
+            assert!(format!("{:?}", point.attributes).contains("Test dashboard"));
+        }
+        let duration = metrics
+            .iter()
+            .find(|m| m.name == "iron_shield.probe.duration")
+            .unwrap();
+        assert_eq!(duration.unit, "ms");
+        let Some(Data::Gauge(gauge)) = &duration.data else {
+            panic!("expected gauge")
+        };
+        assert_eq!(gauge.data_points.len(), 1);
+        assert_eq!(gauge.data_points[0].value, Some(Value::AsInt(42)));
+        state.shutdown_token.cancel();
+        worker.await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn coalesced_updates_are_counted_after_collector_recovers() {
+        use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+        use opentelemetry_proto::tonic::metrics::v1::{
+            metric::Data, number_data_point::Value, AggregationTemporality,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let collector_release = Arc::clone(&release);
+        let collector = Router::new().route(
+            "/v1/metrics",
+            post(move |body: axum::body::Bytes| {
                 let sender = sender.clone();
+                let release = Arc::clone(&collector_release);
+                let requests = Arc::clone(&requests);
                 async move {
+                    let first = requests.fetch_add(1, Ordering::SeqCst) == 0;
                     sender.send(body).unwrap();
-                    StatusCode::ACCEPTED
+                    if first {
+                        release.notified().await;
+                    }
+                    StatusCode::OK
                 }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
-        let mut config: crate::config::Config = json5::from_str(
-            r#"{
-            site_name: "Test dashboard",
-            sites: [{ name: "Example", url: "https://example.com/private?secret=hidden", tags: [] }]
-        }"#,
-        )
-        .unwrap();
-        config.opentelemetry_endpoint = Some(format!("http://{address}/"));
-        let state = Arc::new(UptimeState {
-            config: Arc::new(RwLock::new(config)),
-            history: Arc::new(RwLock::new(HashMap::new())),
-            config_file_path: PathBuf::new(),
-            shutdown_events: broadcast::channel(1).0,
-            updates: broadcast::channel(1).0,
-            shutdown_token: CancellationToken::new(),
-        });
-
-        let response = track_site_click(
-            State(Arc::clone(&state)),
-            Extension(UsageTelemetry::default()),
-            Json(SiteClickEvent {
-                site_name: "Example".into(),
-            }),
-        )
-        .await
-        .into_response();
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
-        let event = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+        let state = metrics_state(format!("http://{address}/v1/metrics"));
+        let worker = start_uptime_metrics(&state);
+        state.updates.send(vec![]).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), receiver.recv())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(event["event"], "site_opened");
-        assert_eq!(event["site_name"], "Example");
-        assert_eq!(event["dashboard_name"], "Test dashboard");
-        assert!(event["generated_at"].as_u64().is_some());
-        assert_eq!(event.as_object().unwrap().len(), 4);
+        for _ in 0..1000 {
+            state.updates.send(vec![]).unwrap();
+        }
+        release.notify_one();
+        let body = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let request = ExportMetricsServiceRequest::decode(body).unwrap();
+        let metrics = &request.resource_metrics[0].scope_metrics[0].metrics;
+        let metric = metrics
+            .iter()
+            .find(|m| m.name == "iron_shield.uptime.updates_coalesced")
+            .unwrap();
+        let Some(Data::Sum(sum)) = &metric.data else {
+            panic!("expected sum")
+        };
+        assert!(sum.is_monotonic);
+        assert_eq!(
+            sum.aggregation_temporality,
+            AggregationTemporality::Cumulative as i32
+        );
+        assert_eq!(sum.data_points[0].value, Some(Value::AsInt(999)));
+        assert_ne!(sum.data_points[0].start_time_unix_nano, 0);
+        state.shutdown_token.cancel();
+        worker.await.unwrap();
+        server.abort();
+    }
 
-        let response = track_site_click(
-            State(state),
-            Extension(UsageTelemetry::default()),
-            Json(SiteClickEvent {
-                site_name: "Unknown".into(),
+    #[tokio::test]
+    async fn stalled_collector_does_not_block_updates_or_shutdown() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let collector = Router::new().route(
+            "/v1/metrics",
+            post(move || {
+                let sender = sender.clone();
+                async move {
+                    sender.send(()).unwrap();
+                    std::future::pending::<StatusCode>().await
+                }
             }),
-        )
-        .await
-        .into_response();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+        let state = metrics_state(format!("http://{address}/v1/metrics"));
+        let worker = start_uptime_metrics(&state);
+        state.updates.send(vec![]).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        for _ in 0..1000 {
+            state.updates.send(vec![]).unwrap();
+        }
         assert!(
             tokio::time::timeout(Duration::from_millis(100), receiver.recv())
                 .await
                 .is_err()
         );
+        state.shutdown_token.cancel();
+        tokio::time::timeout(Duration::from_secs(1), worker)
+            .await
+            .unwrap()
+            .unwrap();
         server.abort();
+    }
+    #[tokio::test]
+    async fn click_handler_rejects_unknown_sites() {
+        let state = metrics_state(String::new());
+        for (name, expected) in [
+            ("Up", StatusCode::ACCEPTED),
+            ("Unknown", StatusCode::BAD_REQUEST),
+        ] {
+            let response = track_site_click(
+                State(Arc::clone(&state)),
+                Extension(UsageTelemetry::default()),
+                Json(SiteClickEvent {
+                    site_name: name.into(),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), expected);
+        }
     }
 }

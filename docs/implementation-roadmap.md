@@ -17,10 +17,10 @@ Acceptance: the GitHub CI workflow passes from a clean checkout.
 1. Introduce validated stable service IDs and separate `launch_url` from an optional probe target. Migrate `disabled` to the optional probe model without breaking existing JSON5 files.
 2. Move probing to one boot-time service. SSE subscribes to its updates; opening or closing a browser tab never starts or stops probes.
 3. Store timestamped results with a bounded failure category. Retain each service's buffer by both age and count; derive `Unknown` before a result and `Stale` after the configured freshness limit.
-4. Reuse a configured HTTP client, cap concurrency, add jitter and per-probe deadlines, and prevent overlapping probes for one service.
+4. Reuse an HTTP client, cap concurrency, set per-probe deadlines, and prevent overlapping probes for one service. Jitter is deferred for the intended small deployment; see [ADR 0004](adr/0004-simple-probe-scheduling.md).
 5. Replace the current application-specific telemetry JSON with standard OTLP/HTTP metrics behind a bounded, newest-wins exporter queue. Remove raw URLs and request headers from telemetry.
 
-Tests: JSON5 migration; first result/unknown/stale; age-and-count trimming; no overlap; deadline; collector-down queue cap and drop counter; OTLP attribute allowlist and a local mock Collector contract.
+Tests: first result/unknown/stale, age-and-count trimming, no overlap, collector-down queue behavior and coalesced-update counter, and a local OTLP protobuf Collector contract are covered in the current worktree. Still needed: JSON5 migration, a deterministic local deadline test, and scheduling around a dozen services including the concurrency cap and queued checks.
 
 Acceptance: a local Collector receives OTLP metrics, while probing remains timely and memory-bounded when that Collector is offline.
 

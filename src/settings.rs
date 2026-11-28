@@ -9,7 +9,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::sync::Arc;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use url::Url;
 
 /// Structure to receive configuration updates from the API
@@ -262,7 +262,7 @@ pub async fn save_config(
 ) -> impl IntoResponse {
     tracing::info!("Saving configuration");
 
-    let result = (|| -> Result<(Option<String>, String)> {
+    let result = (|| -> Result<()> {
         // Validate the configuration update
         payload.validate()?;
 
@@ -302,8 +302,6 @@ pub async fn save_config(
             sites,
         };
 
-        let telemetry_dashboard = new_config.site_name.clone();
-
         // Write the updated configuration to the file
         let config_json = json5::to_string(&new_config).map_err(|e| {
             crate::error::IronShieldError::from(format!("Failed to serialize config: {e}"))
@@ -322,26 +320,14 @@ pub async fn save_config(
             info!("Configuration updated successfully in memory");
         }
 
-        Ok((telemetry_endpoint, telemetry_dashboard))
+        Ok(())
     })();
 
     match result {
-        Ok((telemetry_endpoint, dashboard_name)) => {
-            if let Some(endpoint) = telemetry_endpoint {
-                let state_clone = Arc::clone(&state);
-                tokio::spawn(async move {
-                    if let Err(err) = crate::telemetry::send_uptime_snapshot(
-                        state_clone,
-                        dashboard_name,
-                        endpoint,
-                    )
-                    .await
-                    {
-                        warn!("Failed to send uptime snapshot: {err}");
-                    }
-                });
-            }
-
+        Ok(()) => {
+            let _ = state
+                .updates
+                .send(crate::uptime::snapshot_current_histories(&state));
             (StatusCode::OK, "Configuration saved successfully").into_response()
         }
         Err(e) => {

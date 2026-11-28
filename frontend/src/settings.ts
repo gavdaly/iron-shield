@@ -502,7 +502,7 @@ function saveSettings(): void {
 
     const validationErrors = validateSites();
     if (telemetryInput && !validateOptionalUrlInput(telemetryInput)) {
-        validationErrors.push("Legacy telemetry endpoint must be a valid URL.");
+        validationErrors.push("OTLP metrics endpoint must be a valid URL.");
     }
     if (validationErrors.length > 0) {
         showNotification(`Validation errors:\n${validationErrors.join("\n")}`, "error");

@@ -225,6 +225,7 @@ mod tests {
         Arc::new(UptimeState {
             config: Arc::new(RwLock::new(config)),
             history: Arc::new(RwLock::new(HashMap::new())),
+            latest_results: std::sync::RwLock::new(std::collections::HashMap::new()),
             config_file_path: std::path::PathBuf::from("test-config.json5"),
             shutdown_events,
             updates: broadcast::channel(32).0,

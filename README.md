@@ -16,7 +16,8 @@ kept in a JSON5 file and changes are watched while the application is running.
 - Probes enabled services and retains a short in-memory uptime history.
 - Streams availability updates to the browser using Server-Sent Events.
 - Lets an operator update the JSON5 configuration from the dashboard.
-- Provides an icon endpoint and best-effort OpenTelemetry usage-event export.
+- Provides an icon endpoint and best-effort OpenTelemetry uptime metrics and
+  usage-event export.
 - Runs as a local process or a container on port `3000` by default.
 
 ## Quick start
@@ -54,6 +55,28 @@ Do not commit `config.json5`; it may contain internal service URLs.
 The dashboard watches its configuration file for changes. Its settings editor
 therefore requires the mounted file to be writable.
 
+## OpenTelemetry
+
+Set `opentelemetry_endpoint` in the configuration or settings to the full
+OTLP/HTTP metrics URL, such as `http://localhost:4318/v1/metrics`. This setting
+previously sent application-specific JSON; it now sends OTLP protobuf metrics,
+so update any existing destination. The gauges `iron_shield.uptime` (1 for up,
+0 for down) and `iron_shield.probe.duration` (milliseconds for successful
+checks) carry dashboard and site names, never service URLs. Disabled and
+not-yet-completed checks are omitted. Timestamps describe when the snapshot was
+exported, rather than the original probe time.
+
+The exporter uses a single worker and a bounded update channel; slow or failed
+exports do not block probes, and intermediate updates may be coalesced or lost.
+The cumulative `iron_shield.uptime.updates_coalesced` counter reports update
+signals skipped or combined into a newer snapshot; it resets at restart and is
+exported after the collector recovers. It does not count failed HTTP requests.
+Requests have a five-second timeout. Metrics are best effort and no retry or
+authentication headers are configured; use a local collector or proxy if needed.
+Site-open events use the separate OTLP logs exporter configured through
+`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` (full URL) or `OTEL_EXPORTER_OTLP_ENDPOINT`
+(base URL), with optional `OTEL_EXPORTER_OTLP_LOGS_HEADERS`.
+
 ## Development
 
 | Command | Purpose |
@@ -82,6 +105,16 @@ docker run --rm -p 3000:3000 \
 - [Architecture decisions](docs/adr/)
 - [Current terminology](CONTEXT.md)
 - [Near-term work](TODO.md)
+
+## Monitoring results
+
+A service is **Unknown** until its first completed check. Its result becomes
+**Stale** when it is older than twice the configured check interval plus the
+10-second probe timeout (30 minutes and 10 seconds with the default interval).
+Failures are classified as timeout, connection, HTTP status, or other, without
+storing raw error messages. Each sample records its completion time. In-memory
+history retains at most 50 entries and seven days; it resets when the server
+restarts. Uptime percentages use retained completed checks only.
 
 ## Direction
 
