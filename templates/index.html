@@ -86,8 +86,11 @@
                 aria-label="Monitored sites"
                 aria-live="polite"
             >
-                {% for site in config.sites %}
+                {% for section in sections %}
+                {% if !section.name.is_empty() %}<h2>{{ section.name }}</h2>{% endif %}
+                {% for site in section.sites %}
                 {% include "site_card.html" %}
+                {% endfor %}
                 {% endfor %}
             </div>
         </nav>

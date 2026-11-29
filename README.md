@@ -49,6 +49,8 @@ Do not commit `config.json5`; it may contain internal service URLs.
   the name or URL. The settings editor creates IDs for new services.
 - `name` and `url` — the visible link.
 - `probe_url` — optional HTTP or HTTPS address to check; when omitted, the launch URL is checked.
+- `launcher_only` — set to `true` for a link without monitoring or a status badge.
+- `section`, `pinned`, `order`, `short_label`, and `aliases` — optional launcher grouping, ordering, display, and search settings. Pinned entries appear first within each section; lower `order` values appear first.
 - `category` and `tags` — optional grouping and filtering metadata.
 - `monitor_interval_secs` — how often to check the service; the default is
   900 seconds (15 minutes) and the minimum is 11 seconds. Checks time out after
@@ -58,6 +60,9 @@ Do not commit `config.json5`; it may contain internal service URLs.
 
 The dashboard watches its configuration file for changes. Its settings editor
 therefore requires the mounted file to be writable.
+
+Configuration can also be supplied as TOML by passing a `.toml` file as the
+second command-line argument. The settings editor saves in the original format.
 
 ## OpenTelemetry
 

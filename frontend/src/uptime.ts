@@ -37,7 +37,7 @@ export function initUptimeSSE(): void {
 
   const eventSource = new EventSource("/uptime");
 
-  eventSource.onmessage = (event) => {
+  const applyEvent = (event: MessageEvent): void => {
     try {
       const payload = JSON.parse(event.data) as unknown;
       if (!Array.isArray(payload)) {
@@ -53,6 +53,8 @@ export function initUptimeSSE(): void {
       console.error("Failed to parse uptime data", error);
     }
   };
+  eventSource.addEventListener("snapshot", applyEvent);
+  eventSource.addEventListener("delta", applyEvent);
 
   eventSource.addEventListener("maintenance", (event: MessageEvent) => {
     handleMaintenanceShutdown(eventSource, event.data);

@@ -48,6 +48,7 @@ pub fn default_monitor_interval_secs() -> u64 {
 ///     opentelemetry_endpoint: None,
 ///     sites: vec![
 ///         Site {
+/// #     id: "example".into(), probe_url: None, launcher_only: false, section: String::new(), pinned: false, order: 0, short_label: None, aliases: vec![],
 ///             name: "Google".to_string(),
 ///             url: "https://google.com".to_string(),
 ///             category: "Search".to_string(),
@@ -98,6 +99,7 @@ pub struct Config {
 /// use iron_shield::config::Site;
 ///
 /// let site = Site {
+/// #     id: "example".into(), probe_url: None, launcher_only: false, section: String::new(), pinned: false, order: 0, short_label: None, aliases: vec![],
 ///     name: "Google".to_string(),
 ///     url: "https://google.com".to_string(),
 ///     category: "Search Engines".to_string(),
@@ -122,6 +124,24 @@ pub struct Site {
     /// Optional HTTP(S) URL to probe instead of the launch URL.
     #[serde(default)]
     pub probe_url: Option<String>,
+    /// A launcher-only service is never probed.
+    #[serde(default)]
+    pub launcher_only: bool,
+    /// Optional section heading.
+    #[serde(default)]
+    pub section: String,
+    /// Show before other services in the same section.
+    #[serde(default)]
+    pub pinned: bool,
+    /// Sort order within a section.
+    #[serde(default)]
+    pub order: i32,
+    /// Optional short label.
+    #[serde(default)]
+    pub short_label: Option<String>,
+    /// Additional search terms.
+    #[serde(default)]
+    pub aliases: Vec<String>,
     /// Category for grouping sites
     #[serde(default)]
     pub category: String,
@@ -240,7 +260,15 @@ impl Config {
                 config_file_path.display()
             ))
         })?;
-        let config: Config = json5::from_str(&config_str).map_err(|e| {
+        let parsed = if config_file_path
+            .extension()
+            .is_some_and(|ext| ext == "toml")
+        {
+            toml::from_str(&config_str).map_err(|e| e.to_string())
+        } else {
+            json5::from_str(&config_str).map_err(|e| e.to_string())
+        };
+        let config: Config = parsed.map_err(|e| {
             crate::error::IronShieldError::Generic(format!(
                 "Failed to parse config file {}: {e}",
                 config_file_path.display()
@@ -550,6 +578,21 @@ mod tests {
     use tempfile::NamedTempFile;
 
     #[test]
+    fn toml_and_json5_load_equivalent_launcher_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = dir.path().join("config.json5");
+        let toml = dir.path().join("config.toml");
+        std::fs::write(&json, r#"{ sites: [{ id: 'docs', name: 'Docs', url: 'https://example.com', tags: [], launcher_only: true, section: 'Work', pinned: true, order: 2, short_label: 'D', aliases: ['manual'] }] }"#).unwrap();
+        std::fs::write(&toml, "[[sites]]\nid = 'docs'\nname = 'Docs'\nurl = 'https://example.com'\ntags = []\nlauncher_only = true\nsection = 'Work'\npinned = true\norder = 2\nshort_label = 'D'\naliases = ['manual']\n").unwrap();
+        let a = Config::load(&json).unwrap();
+        let b = Config::load(&toml).unwrap();
+        assert_eq!(
+            serde_json::to_value(a).unwrap(),
+            serde_json::to_value(b).unwrap()
+        );
+    }
+
+    #[test]
     fn default_site_name_returns_expected_value() {
         assert_eq!(default_site_name(), "Iron Shield Dashboard");
     }
@@ -677,6 +720,12 @@ mod tests {
     #[test]
     fn site_creation_with_all_fields() {
         let site = Site {
+            launcher_only: false,
+            section: String::new(),
+            pinned: false,
+            order: 0,
+            short_label: None,
+            aliases: vec![],
             id: "Test Site".to_string(),
             name: "Test Site".to_string(),
             url: "https://test.com".to_string(),
@@ -700,6 +749,12 @@ mod tests {
     #[test]
     fn site_creation_with_default_category() {
         let site = Site {
+            launcher_only: false,
+            section: String::new(),
+            pinned: false,
+            order: 0,
+            short_label: None,
+            aliases: vec![],
             id: "Test Site".to_string(),
             name: "Test Site".to_string(),
             url: "https://test.com".to_string(),
@@ -730,6 +785,12 @@ mod tests {
     fn site_default_uptime_percentage() {
         // Create a blank site and check that uptime_percentage defaults to 0.0
         let site = Site {
+            launcher_only: false,
+            section: String::new(),
+            pinned: false,
+            order: 0,
+            short_label: None,
+            aliases: vec![],
             id: "Test Site".to_string(),
             name: "Test Site".to_string(),
             url: "https://example.com".to_string(),
