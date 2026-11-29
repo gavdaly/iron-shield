@@ -42,7 +42,7 @@ impl IconState {
     }
 }
 
-/// Serve an icon only for a configured service; unknown or unsafe targets return 404.
+/// Serve an icon only for a configured service; unknown services return 404.
 #[derive(serde::Deserialize)]
 pub struct IconQuery {
     site: String,
@@ -57,8 +57,11 @@ pub async fn icon(State(state): State<Arc<IconState>>, Query(query): Query<IconQ
             .find(|site| site.name == query.site)
             .map(|site| site.url.clone())
     });
-    let Some(url) = url.and_then(|value| favicon_url(&value)) else {
+    let Some(url) = url else {
         return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(url) = favicon_url(&url) else {
+        return fallback_icon();
     };
     let cell = {
         let mut cache = state.cache.lock().await;
@@ -71,7 +74,7 @@ pub async fn icon(State(state): State<Arc<IconState>>, Query(query): Query<IconQ
                     .or_insert_with(|| Arc::new(OnceCell::new())),
             )
         } else {
-            return StatusCode::NOT_FOUND.into_response();
+            return fallback_icon();
         }
     };
     let icon = cell
@@ -92,8 +95,15 @@ pub async fn icon(State(state): State<Arc<IconState>>, Query(query): Query<IconQ
             icon.bytes.clone(),
         )
             .into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => fallback_icon(),
     }
+}
+
+fn fallback_icon() -> Response {
+    (
+        [(header::CONTENT_TYPE, "image/svg+xml"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="gray" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.3 2.3 3.4 5.1 3.4 8.5s-1.1 6.2-3.4 8.5C9.7 18.2 8.6 15.4 8.6 12S9.7 5.8 12 3.5Z"/></svg>"#,
+    ).into_response()
 }
 
 fn favicon_url(value: &str) -> Option<Url> {
@@ -201,6 +211,39 @@ fn image_type(bytes: &[u8]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn configured_private_service_gets_a_fallback_icon() {
+        let mut config = Config::default();
+        config.sites =
+            vec![
+                serde_json::from_str(r#"{"name":"Private","url":"http://127.0.0.1","tags":[]}"#)
+                    .unwrap(),
+            ];
+        let state = Arc::new(IconState::new(Arc::new(RwLock::new(config))));
+        let response = icon(
+            State(state),
+            Query(IconQuery {
+                site: "Private".into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/svg+xml");
+    }
+
+    #[tokio::test]
+    async fn unknown_service_still_returns_not_found() {
+        let state = Arc::new(IconState::new(Arc::new(RwLock::new(Config::default()))));
+        let response = icon(
+            State(state),
+            Query(IconQuery {
+                site: "missing".into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
 
     #[test]
     fn icon_targets_exclude_credentials_private_addresses_and_unsafe_content() {
