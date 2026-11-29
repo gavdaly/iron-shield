@@ -1,0 +1,22 @@
+# Simple probe scheduling for a small launcher
+
+Iron Shield is a browser landing page for a home lab or small business, typically
+monitoring around a dozen services. Its purpose is to make those services easy
+to launch and provide a recent indication of availability; it is not designed
+as a high-scale or real-time monitoring platform.
+
+Probes run independently of browser connections. Each service defaults to a
+15-minute interval, requests time out after 10 seconds, and no service can
+have overlapping probes. The shared concurrency limit is 10. Services may
+therefore be checked in a short burst, with excess checks queued.
+
+We will not add scheduling jitter for the intended deployment size. Spreading
+these checks randomly adds behavior and testing complexity without a clear
+benefit for a small number of services and a low check frequency. We will
+instead test a representative set of roughly a dozen services to confirm the
+concurrency limit and that queued checks complete.
+
+Revisit jitter if actual deployments grow substantially, synchronized checks
+noticeably burden service hosts or the network, or external probe targets impose
+rate limits. Revisit the interval, concurrency limit, and timeout together if
+those needs change.

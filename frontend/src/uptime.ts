@@ -6,6 +6,8 @@ import { prefersReducedMotion } from "./a11y.ts";
  */
 interface HistorySample {
   status: string;
+  timestamp: number;
+  failure?: "timeout" | "connection" | "http_status" | "other" | null;
   response_time_ms?: number | null;
 }
 
@@ -35,7 +37,7 @@ export function initUptimeSSE(): void {
 
   const eventSource = new EventSource("/uptime");
 
-  eventSource.onmessage = (event) => {
+  const applyEvent = (event: MessageEvent): void => {
     try {
       const payload = JSON.parse(event.data) as unknown;
       if (!Array.isArray(payload)) {
@@ -51,6 +53,8 @@ export function initUptimeSSE(): void {
       console.error("Failed to parse uptime data", error);
     }
   };
+  eventSource.addEventListener("snapshot", applyEvent);
+  eventSource.addEventListener("delta", applyEvent);
 
   eventSource.addEventListener("maintenance", (event: MessageEvent) => {
     handleMaintenanceShutdown(eventSource, event.data);
@@ -68,8 +72,7 @@ function updateSiteCard(info: UptimeInfo): void {
   const siteCards = document.querySelectorAll<HTMLElement>(".site-card");
 
   siteCards.forEach((card) => {
-    const siteName = card.querySelector<HTMLElement>(".site-name")?.textContent?.trim();
-    if (!siteName || siteName !== info.site_id) {
+    if (card.dataset.siteId !== info.site_id) {
       return;
     }
 
@@ -90,12 +93,12 @@ function updateSiteCard(info: UptimeInfo): void {
       card.dataset.status = normalizedStatus;
       uptimeElement.className = `uptime ${normalizedStatus}`;
       const statusText = formatStatus(normalizedStatus);
-      const percentage = info.uptime_percentage.toFixed(1);
+      const percentage = info.history.some((entry) => entry.status === "up" || entry.status === "down") ? `${info.uptime_percentage.toFixed(1)}%` : "--";
       const averageResponse = formatAverageResponseLabel(info.history);
       uptimeElement.innerHTML = `
         <span class="status-text">${statusText}</span>
         <div class="uptime-details">
-          <span class="uptime-percentage">Uptime ${percentage}%</span>
+          <span class="uptime-percentage">Uptime ${percentage}</span>
           <span class="avg-response-time">${averageResponse}</span>
         </div>
       `;
@@ -187,7 +190,7 @@ function buildHistoryBars(
     bar.id = anchorId;
     bar.setAttribute(
       "aria-label",
-      `${formatStatus(normalizedStatus)} – ${formatPopoverDetail(normalizedStatus, sample.response_time_ms)}`,
+      `${formatStatus(normalizedStatus)} – ${formatPopoverDetail(normalizedStatus, sample.response_time_ms, sample.failure, sample.timestamp)}`,
     );
 
     const popover = document.createElement("dialog");
@@ -195,7 +198,7 @@ function buildHistoryBars(
     popover.setAttribute("popover", "manual");
     popover.innerHTML = `
       <div class="popover-status">${formatStatus(normalizedStatus)}</div>
-      <div class="popover-label">${formatPopoverDetail(normalizedStatus, sample.response_time_ms)}</div>
+      <div class="popover-label">${formatPopoverDetail(normalizedStatus, sample.response_time_ms, sample.failure, sample.timestamp)}</div>
     `;
 
     attachPopoverTriggers(bar, popover as PopoverElement);
@@ -284,7 +287,7 @@ function createHistoryKey(history: HistorySample[]): string {
   }
 
   return history
-    .map((sample) => `${sample.status}:${sample.response_time_ms ?? "na"}`)
+    .map((sample) => `${sample.status}:${sample.timestamp}:${sample.failure ?? ""}:${sample.response_time_ms ?? "na"}`)
     .join("|");
 }
 
@@ -301,9 +304,11 @@ function formatStatus(status: string): string {
   return `${status.charAt(0).toUpperCase()}${status.slice(1)}`;
 }
 
-function formatPopoverDetail(status: string, responseTime?: number | null): string {
+function formatPopoverDetail(status: string, responseTime?: number | null, failure?: HistorySample["failure"], timestamp?: number): string {
+  const checked = timestamp ? ` · ${new Date(timestamp * 1000).toLocaleString()}` : "";
   if (status === "down") {
-    return "Unreachable";
+    const reasons: Record<string, string> = { timeout: "Timed out", connection: "Connection failed", http_status: "HTTP error", other: "Request failed" };
+    return `${reasons[failure ?? ""] ?? "Request failed"}${checked}`;
   }
 
   if (status === "loading") {
@@ -314,7 +319,7 @@ function formatPopoverDetail(status: string, responseTime?: number | null): stri
     return "Monitoring paused";
   }
 
-  return `Response ${formatResponseTime(responseTime)}`;
+  return `Response ${formatResponseTime(responseTime)}${checked}`;
 }
 
 function formatAverageResponseLabel(history: HistorySample[]): string {

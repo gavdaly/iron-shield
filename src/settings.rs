@@ -9,7 +9,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::sync::Arc;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use url::Url;
 
 /// Structure to receive configuration updates from the API
@@ -37,6 +37,7 @@ use url::Url;
 ///     opentelemetry_endpoint: None,
 ///     sites: vec![
 ///         SiteUpdate {
+/// #     id: "example".into(), probe_url: None, launcher_only: false, section: String::new(), pinned: false, order: 0, short_label: None, aliases: vec![],
 ///             name: "Example".to_string(),
 ///             url: "https://example.com".to_string(),
 ///             category: "Web".to_string(),
@@ -93,6 +94,7 @@ impl ConfigUpdate {
     ///     opentelemetry_endpoint: None,
     ///     sites: vec![
     ///         SiteUpdate {
+    /// #           id: "example".into(), probe_url: None, launcher_only: false, section: String::new(), pinned: false, order: 0, short_label: None, aliases: vec![],
     ///             name: "Example".to_string(),
     ///             url: "https://example.com".to_string(),
     ///             category: "Web".to_string(),
@@ -120,7 +122,15 @@ impl ConfigUpdate {
             _ => return Err(crate::error::IronShieldError::from("Invalid clock format")),
         }
 
+        let mut ids = std::collections::HashSet::new();
         for site in &self.sites {
+            if !site.id.is_empty()
+                && (!crate::config::valid_site_id(&site.id) || !ids.insert(&site.id))
+            {
+                return Err(crate::error::IronShieldError::from(
+                    "Service IDs must be unique and valid",
+                ));
+            }
             if site.name.trim().is_empty() {
                 return Err(crate::error::IronShieldError::from(
                     "Site name cannot be empty",
@@ -138,6 +148,16 @@ impl ConfigUpdate {
                     "Invalid URL format: {}",
                     site.url
                 )));
+            }
+
+            if site
+                .probe_url
+                .as_deref()
+                .is_some_and(|target| !crate::config::valid_probe_url(target))
+            {
+                return Err(crate::error::IronShieldError::from(
+                    "Probe URL must be a valid HTTP or HTTPS URL",
+                ));
             }
 
             if site.monitor_interval_secs < crate::config::MIN_MONITOR_INTERVAL_SECS {
@@ -187,6 +207,7 @@ impl ConfigUpdate {
 /// use iron_shield::settings::SiteUpdate;
 ///
 /// let site_update = SiteUpdate {
+/// #     id: "example".into(), probe_url: None, launcher_only: false, section: String::new(), pinned: false, order: 0, short_label: None, aliases: vec![],
 ///     name: "Example Site".to_string(),
 ///     url: "https://example.com".to_string(),
 ///     category: "Web Services".to_string(),
@@ -200,10 +221,28 @@ impl ConfigUpdate {
 /// ```
 #[derive(Deserialize, Serialize, Clone)]
 pub struct SiteUpdate {
+    /// Persistent service ID; empty for newly created services.
+    #[serde(default)]
+    pub id: String,
     /// The display name for the site
     pub name: String,
     /// The URL to monitor
     pub url: String,
+    /// Optional HTTP(S) probe target; defaults to the launch URL.
+    #[serde(default)]
+    pub probe_url: Option<String>,
+    #[serde(default)]
+    pub launcher_only: bool,
+    #[serde(default)]
+    pub section: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub order: i32,
+    #[serde(default)]
+    pub short_label: Option<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
     /// The category of the site for organizational purposes
     pub category: String,
     /// A vector of tags to associate with the site
@@ -262,7 +301,7 @@ pub async fn save_config(
 ) -> impl IntoResponse {
     tracing::info!("Saving configuration");
 
-    let result = (|| -> Result<(Option<String>, String)> {
+    let result = (|| -> Result<()> {
         // Validate the configuration update
         payload.validate()?;
 
@@ -283,16 +322,30 @@ pub async fn save_config(
         let sites: Vec<crate::config::Site> = payload
             .sites
             .into_iter()
-            .map(|site_update| crate::config::Site {
-                name: site_update.name,
-                url: site_update.url,
-                category: site_update.category,
-                tags: site_update.tags,
-                monitor_interval_secs: site_update.monitor_interval_secs,
-                disabled: site_update.disabled,
-                uptime_percentage: 0.0, // Initialize to 0.0, will be updated by uptime service
+            .map(|site_update| {
+                Ok(crate::config::Site {
+                    id: if site_update.id.is_empty() {
+                        crate::config::new_site_id()?
+                    } else {
+                        site_update.id
+                    },
+                    name: site_update.name,
+                    url: site_update.url,
+                    probe_url: site_update.probe_url,
+                    launcher_only: site_update.launcher_only,
+                    section: site_update.section,
+                    pinned: site_update.pinned,
+                    order: site_update.order,
+                    short_label: site_update.short_label,
+                    aliases: site_update.aliases,
+                    category: site_update.category,
+                    tags: site_update.tags,
+                    monitor_interval_secs: site_update.monitor_interval_secs,
+                    disabled: site_update.disabled,
+                    uptime_percentage: 0.0, // Initialize to 0.0, will be updated by uptime service
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
 
         // Create a new configuration based on the payload
         let new_config = Config {
@@ -302,10 +355,17 @@ pub async fn save_config(
             sites,
         };
 
-        let telemetry_dashboard = new_config.site_name.clone();
-
         // Write the updated configuration to the file
-        let config_json = json5::to_string(&new_config).map_err(|e| {
+        let serialized = if state
+            .config_file_path
+            .extension()
+            .is_some_and(|ext| ext == "toml")
+        {
+            toml::to_string_pretty(&new_config).map_err(|e| e.to_string())
+        } else {
+            json5::to_string(&new_config).map_err(|e| e.to_string())
+        };
+        let config_json = serialized.map_err(|e| {
             crate::error::IronShieldError::from(format!("Failed to serialize config: {e}"))
         })?;
 
@@ -322,26 +382,14 @@ pub async fn save_config(
             info!("Configuration updated successfully in memory");
         }
 
-        Ok((telemetry_endpoint, telemetry_dashboard))
+        Ok(())
     })();
 
     match result {
-        Ok((telemetry_endpoint, dashboard_name)) => {
-            if let Some(endpoint) = telemetry_endpoint {
-                let state_clone = Arc::clone(&state);
-                tokio::spawn(async move {
-                    if let Err(err) = crate::telemetry::send_uptime_snapshot(
-                        state_clone,
-                        dashboard_name,
-                        endpoint,
-                    )
-                    .await
-                    {
-                        warn!("Failed to send uptime snapshot: {err}");
-                    }
-                });
-            }
-
+        Ok(()) => {
+            let _ = state
+                .updates
+                .send(crate::uptime::snapshot_current_histories(&state));
             (StatusCode::OK, "Configuration saved successfully").into_response()
         }
         Err(e) => {
@@ -362,8 +410,16 @@ mod tests {
             clock: "24hour".to_string(),
             opentelemetry_endpoint: None,
             sites: vec![SiteUpdate {
+                launcher_only: false,
+                section: String::new(),
+                pinned: false,
+                order: 0,
+                short_label: None,
+                aliases: vec![],
+                id: "Example".to_string(),
                 name: "Example".to_string(),
                 url: "https://example.com".to_string(),
+                probe_url: None,
                 category: "Web".to_string(),
                 tags: vec!["test".to_string()],
                 monitor_interval_secs: crate::config::DEFAULT_MONITOR_INTERVAL_SECS,
@@ -405,8 +461,16 @@ mod tests {
             clock: "24hour".to_string(),
             opentelemetry_endpoint: None,
             sites: vec![SiteUpdate {
+                launcher_only: false,
+                section: String::new(),
+                pinned: false,
+                order: 0,
+                short_label: None,
+                aliases: vec![],
+                id: String::new(),
                 name: String::new(),
                 url: "https://example.com".to_string(),
+                probe_url: None,
                 category: "Web".to_string(),
                 tags: vec!["test".to_string()],
                 monitor_interval_secs: crate::config::DEFAULT_MONITOR_INTERVAL_SECS,
@@ -429,8 +493,16 @@ mod tests {
             clock: "24hour".to_string(),
             opentelemetry_endpoint: None,
             sites: vec![SiteUpdate {
+                launcher_only: false,
+                section: String::new(),
+                pinned: false,
+                order: 0,
+                short_label: None,
+                aliases: vec![],
+                id: "Example".to_string(),
                 name: "Example".to_string(),
                 url: "invalid-url".to_string(),
+                probe_url: None,
                 category: "Web".to_string(),
                 tags: vec!["test".to_string()],
                 monitor_interval_secs: crate::config::DEFAULT_MONITOR_INTERVAL_SECS,
@@ -450,8 +522,16 @@ mod tests {
             clock: "24hour".to_string(),
             opentelemetry_endpoint: None,
             sites: vec![SiteUpdate {
+                launcher_only: false,
+                section: String::new(),
+                pinned: false,
+                order: 0,
+                short_label: None,
+                aliases: vec![],
+                id: "Example".to_string(),
                 name: "Example".to_string(),
                 url: "https://example.com".to_string(),
+                probe_url: None,
                 category: "Web".to_string(),
                 tags: vec!["test".to_string()],
                 monitor_interval_secs: invalid_interval,
@@ -496,8 +576,16 @@ mod tests {
     #[test]
     fn test_site_update_creation() {
         let site_update = SiteUpdate {
+            launcher_only: false,
+            section: String::new(),
+            pinned: false,
+            order: 0,
+            short_label: None,
+            aliases: vec![],
+            id: "Test Site".to_string(),
             name: "Test Site".to_string(),
             url: "https://test.com".to_string(),
+            probe_url: None,
             category: "Test Category".to_string(),
             tags: vec!["tag1".to_string(), "tag2".to_string()],
             monitor_interval_secs: crate::config::DEFAULT_MONITOR_INTERVAL_SECS,

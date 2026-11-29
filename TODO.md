@@ -1,8 +1,9 @@
 # Iron Shield — remaining work
 
-This is the working checklist distilled from the implementation roadmap and
-operator checklist. The roadmap remains the source of truth for detailed
-design and acceptance criteria.
+This is the working checklist for Iron Shield, a browser landing page for a
+home lab or small business, typically monitoring around a dozen services.
+Completed items describe the current worktree, including uncommitted changes.
+See the implementation roadmap for phase details and acceptance criteria.
 
 ## Complete
 
@@ -11,21 +12,28 @@ design and acceptance criteria.
 - [x] Current JSON5 launcher, in-memory uptime history, SSE updates, settings
   editing, and basic usage telemetry.
 
-## Next: monitoring core
-
-- [ ] Add stable, validated service IDs and distinguish `launch_url` from an
-  optional probe target, while migrating existing `disabled` configuration.
+- [x] Add stable, validated service IDs across configuration, monitoring,
+  settings, browser updates, and metrics.
+- [x] Distinguish the launch URL from an optional probe target while preserving
+  the disabled setting.
 - [x] Run probing as a single boot-time service independently of browser
   connections (covered by a lifecycle test).
-- [ ] Model `Unknown`, `Stale`, timestamped results, and bounded failure
+- [x] Model `Unknown`, `Stale`, timestamped results, and bounded failure
   categories; trim histories by both age and sample count.
-- [x] Reuse an HTTP client, cap probe concurrency, and set a request deadline.
-- [ ] Add jitter and verify per-service non-overlap and scheduling under load.
-- [ ] Replace the legacy uptime JSON export with bounded, non-blocking
-  OTLP/HTTP metrics. Site-open events already use OTLP logs; those are separate
-  from uptime metrics.
-- [ ] Add the specified migration, freshness, retention, timeout, queue-cap,
-  and Collector-contract tests.
+- [x] Reuse an HTTP client, cap probe concurrency at 10, and set a 10-second
+  request deadline.
+- [x] Schedule probes independently, default to a 15-minute interval, and
+  prevent per-service overlap.
+- [x] Cover unknown/stale states and history age/count retention.
+- [x] Test scheduling with about a dozen services, including the concurrency
+  cap and eventual completion of queued checks. Jitter is not planned at this
+  scale; see [the scheduling decision](docs/adr/0004-simple-probe-scheduling.md).
+- [x] Replace the legacy uptime JSON export with bounded, non-blocking
+  OTLP/HTTP metrics and verify its protobuf collector contract. Site-open events
+  use the separate OTLP logs exporter. A cumulative counter tracks update
+  signals coalesced or overwritten while exporting.
+- [x] Test separate probe targets, fallback behavior, and disabled settings.
+- [x] Test the probe timeout and failure categories with deterministic local cases.
 
 ## Then: launcher and live updates
 
@@ -56,7 +64,10 @@ design and acceptance criteria.
 
 - [ ] Choose the deployment target, service manager, and direct-Nebula versus
   trusted-proxy access model.
-- [ ] Set probe, history, freshness, concurrency, and resource budgets.
+- [x] Set initial monitoring defaults: 15-minute interval, 10-second deadline,
+  10 concurrent probes, 50 samples or seven days of history, and a stale
+  threshold of twice the interval plus 10 seconds.
+- [ ] Revisit resource budgets if the intended deployment size changes.
 - [ ] Provision a non-production OTLP Collector and define the retention,
   dashboard, alerting, and ownership model.
 - [ ] Supply safe monitored, launcher-only, and failing-service fixtures.
@@ -73,3 +84,4 @@ design and acceptance criteria.
   local fixture replaces the external dependency.
 - [ ] Container smoke test uses a safe fixture configuration.
 - [ ] Document deployment, rollback, and manual verification changes.
+

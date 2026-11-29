@@ -32,6 +32,7 @@ use tracing::error;
 ///     clock: Clock::Hour24,
 ///     opentelemetry_endpoint: None,
 ///     sites: vec![Site {
+/// #     id: "example".into(), probe_url: None, launcher_only: false, section: String::new(), pinned: false, order: 0, short_label: None, aliases: vec![],
 ///         name: "Example".to_string(),
 ///         url: "https://example.com".to_string(),
 ///         category: "Web".to_string(),
@@ -56,6 +57,50 @@ pub struct IndexTemplate {
     config_json: String,
     /// Maximum number of uptime history entries shown in the UI
     max_history_entries: usize,
+    sections: Vec<Section>,
+    snapshot: Vec<crate::uptime::UptimeHistory>,
+}
+
+impl IndexTemplate {
+    fn status(&self, id: &str) -> &'static str {
+        use crate::uptime::UptimeStatus;
+        match self
+            .snapshot
+            .iter()
+            .find(|item| item.site_id == id)
+            .map(|item| item.status)
+        {
+            Some(UptimeStatus::Up) => "Up",
+            Some(UptimeStatus::Down) => "Down",
+            Some(UptimeStatus::Stale) => "Stale",
+            Some(UptimeStatus::Disabled) => "Paused",
+            _ => "Unknown",
+        }
+    }
+}
+
+struct Section {
+    name: String,
+    sites: Vec<crate::config::Site>,
+}
+
+fn sections(sites: &[crate::config::Site]) -> Vec<Section> {
+    let mut sections: Vec<Section> = Vec::new();
+    for site in sites {
+        if sections
+            .last()
+            .is_none_or(|section| section.name != site.section)
+        {
+            sections.push(Section {
+                name: site.section.clone(),
+                sites: Vec::new(),
+            });
+        }
+        if let Some(section) = sections.last_mut() {
+            section.sites.push(site.clone());
+        }
+    }
+    sections
 }
 
 /// Generates the index template with loaded configuration
@@ -104,8 +149,14 @@ pub async fn generate_index(State(state): State<Arc<UptimeState>>) -> impl IntoR
     // Get the config from the shared state
     match state.config.read() {
         Ok(config_guard) => {
-            let config = config_guard.clone(); // Clone the config to avoid holding the lock
+            let mut config = config_guard.clone(); // Clone the config to avoid holding the lock
             drop(config_guard); // Explicitly drop the lock as soon as possible
+            config.sites.sort_by(|a, b| {
+                a.section
+                    .cmp(&b.section)
+                    .then_with(|| b.pinned.cmp(&a.pinned))
+                    .then_with(|| a.order.cmp(&b.order))
+            });
 
             // Get current UTC time from utility function
 
@@ -117,8 +168,16 @@ pub async fn generate_index(State(state): State<Arc<UptimeState>>) -> impl IntoR
                     .sites
                     .iter()
                     .map(|site| SiteUpdate {
+                        id: site.id.clone(),
                         name: site.name.clone(),
                         url: site.url.clone(),
+                        probe_url: site.probe_url.clone(),
+                        launcher_only: site.launcher_only,
+                        section: site.section.clone(),
+                        pinned: site.pinned,
+                        order: site.order,
+                        short_label: site.short_label.clone(),
+                        aliases: site.aliases.clone(),
                         category: site.category.clone(),
                         tags: site.tags.clone(),
                         monitor_interval_secs: site.monitor_interval_secs,
@@ -128,7 +187,7 @@ pub async fn generate_index(State(state): State<Arc<UptimeState>>) -> impl IntoR
             };
 
             let config_json = match serde_json::to_string(&config_for_client) {
-                Ok(json) => json,
+                Ok(json) => json.replace('<', "\\u003c"),
                 Err(e) => {
                     error!("Failed to serialize config for settings modal: {e}");
                     return (
@@ -140,6 +199,8 @@ pub async fn generate_index(State(state): State<Arc<UptimeState>>) -> impl IntoR
             };
 
             let template = IndexTemplate {
+                sections: sections(&config.sites),
+                snapshot: crate::uptime::snapshot_current_histories(&state),
                 config,
                 config_json,
                 max_history_entries: crate::uptime::MAX_HISTORY_ENTRIES,
@@ -197,8 +258,16 @@ mod tests {
             clock,
             opentelemetry_endpoint: None,
             sites: vec![Site {
+                launcher_only: false,
+                section: String::new(),
+                pinned: false,
+                order: 0,
+                short_label: None,
+                aliases: vec![],
+                id: "Docs".to_string(),
                 name: "Docs".to_string(),
                 url: "https://docs.example.com".to_string(),
+                probe_url: None,
                 category: "Reference".to_string(),
                 tags: vec!["docs".to_string()],
                 monitor_interval_secs: crate::config::DEFAULT_MONITOR_INTERVAL_SECS,
@@ -225,6 +294,7 @@ mod tests {
         Arc::new(UptimeState {
             config: Arc::new(RwLock::new(config)),
             history: Arc::new(RwLock::new(HashMap::new())),
+            latest_results: std::sync::RwLock::new(std::collections::HashMap::new()),
             config_file_path: std::path::PathBuf::from("test-config.json5"),
             shutdown_events,
             updates: broadcast::channel(32).0,
@@ -241,6 +311,8 @@ mod tests {
     fn index_template_renders_site_name_and_clock() {
         let config = build_config("Test Dashboard", Clock::Hour12);
         let template = IndexTemplate {
+            sections: sections(&config.sites),
+            snapshot: Vec::new(),
             config,
             config_json: "{}".to_string(),
             max_history_entries: crate::uptime::MAX_HISTORY_ENTRIES,
@@ -261,6 +333,23 @@ mod tests {
         );
         assert!(rendered.contains("class=\"site-icon\""));
         assert!(rendered.contains("class=\"site-favicon\""));
+    }
+
+    #[tokio::test]
+    async fn launcher_only_renders_link_without_monitoring_controls() {
+        let mut config = build_config("Dashboard", Clock::None);
+        config.sites[0].launcher_only = true;
+        config.sites[0].section = "Work".into();
+        config.sites[0].aliases = vec!["manual".into()];
+        let response = generate_index(State(build_state(config)))
+            .await
+            .into_response();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("https://docs.example.com"));
+        assert!(html.contains("manual"));
+        assert!(html.contains("<h2>Work</h2>"));
+        assert!(!html.contains("class=\"uptime\""));
     }
 
     #[tokio::test]

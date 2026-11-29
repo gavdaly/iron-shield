@@ -7,7 +7,7 @@ most recent availability visible at a glance. It is not intended as an
 enterprise monitoring or incident-response platform.
 
 The application is written in Rust with Axum, renders its initial page on the
-server, and bundles a small TypeScript frontend with Rspack. Configuration is
+server, and bundles a small TypeScript frontend with esbuild. Configuration is
 kept in a JSON5 file and changes are watched while the application is running.
 
 ## What it does today
@@ -16,7 +16,8 @@ kept in a JSON5 file and changes are watched while the application is running.
 - Probes enabled services and retains a short in-memory uptime history.
 - Streams availability updates to the browser using Server-Sent Events.
 - Lets an operator update the JSON5 configuration from the dashboard.
-- Provides an icon endpoint and best-effort OpenTelemetry usage-event export.
+- Provides an icon endpoint and best-effort OpenTelemetry uptime metrics and
+  usage-event export.
 - Runs as a local process or a container on port `3000` by default.
 
 ## Quick start
@@ -43,14 +44,47 @@ Do not commit `config.json5`; it may contain internal service URLs.
 
 `config.example.json5` is the supported starting point. Each service has:
 
+- `id` — a unique, permanent identifier for the service. Use letters, numbers,
+  hyphens or underscores (up to 64 characters); keep it unchanged when editing
+  the name or URL. The settings editor creates IDs for new services.
 - `name` and `url` — the visible link.
+- `probe_url` — optional HTTP or HTTPS address to check; when omitted, the launch URL is checked.
+- `launcher_only` — set to `true` for a link without monitoring or a status badge.
+- `section`, `pinned`, `order`, `short_label`, and `aliases` — optional launcher grouping, ordering, display, and search settings. Pinned entries appear first within each section; lower `order` values appear first.
 - `category` and `tags` — optional grouping and filtering metadata.
-- `monitor_interval_secs` — how often to check the service; the minimum is
-  five seconds.
+- `monitor_interval_secs` — how often to check the service; the default is
+  900 seconds (15 minutes) and the minimum is 11 seconds. Checks time out after
+  10 seconds. Existing values below 11 seconds are clamped to 11 seconds by
+  the monitor; update them in the configuration before saving settings.
 - `disabled` — skips uptime monitoring while retaining the launcher link.
 
 The dashboard watches its configuration file for changes. Its settings editor
 therefore requires the mounted file to be writable.
+
+Configuration can also be supplied as TOML by passing a `.toml` file as the
+second command-line argument. The settings editor saves in the original format.
+
+## OpenTelemetry
+
+Set `opentelemetry_endpoint` in the configuration or settings to the full
+OTLP/HTTP metrics URL, such as `http://localhost:4318/v1/metrics`. This setting
+previously sent application-specific JSON; it now sends OTLP protobuf metrics,
+so update any existing destination. The gauges `iron_shield.uptime` (1 for up,
+0 for down) and `iron_shield.probe.duration` (milliseconds for successful
+checks) carry dashboard and site names and service IDs, never service URLs. Disabled and
+not-yet-completed checks are omitted. Timestamps describe when the snapshot was
+exported, rather than the original probe time.
+
+The exporter uses a single worker and a bounded update channel; slow or failed
+exports do not block probes, and intermediate updates may be coalesced or lost.
+The cumulative `iron_shield.uptime.updates_coalesced` counter reports update
+signals skipped or combined into a newer snapshot; it resets at restart and is
+exported after the collector recovers. It does not count failed HTTP requests.
+Requests have a five-second timeout. Metrics are best effort and no retry or
+authentication headers are configured; use a local collector or proxy if needed.
+Site-open events use the separate OTLP logs exporter configured through
+`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` (full URL) or `OTEL_EXPORTER_OTLP_ENDPOINT`
+(base URL), with optional `OTEL_EXPORTER_OTLP_LOGS_HEADERS`.
 
 ## Development
 
@@ -81,6 +115,16 @@ docker run --rm -p 3000:3000 \
 - [Current terminology](CONTEXT.md)
 - [Near-term work](TODO.md)
 
+## Monitoring results
+
+A service is **Unknown** until its first completed check. Its result becomes
+**Stale** when it is older than twice the configured check interval plus the
+10-second probe timeout (30 minutes and 10 seconds with the default interval).
+Failures are classified as timeout, connection, HTTP status, or other, without
+storing raw error messages. Each sample records its completion time. In-memory
+history retains at most 50 entries and seven days; it resets when the server
+restarts. Uptime percentages use retained completed checks only.
+
 ## Direction
 
 Iron Shield deliberately keeps monitoring state in memory and delegates
@@ -96,3 +140,4 @@ in the deployment secret manager, not in JSON5/TOML files or Git. Do not
 expose the settings editor publicly. Planned network visibility features are
 defence in depth; access to the underlying services must remain enforced by
 Nebula and each service itself.
+

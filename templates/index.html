@@ -86,8 +86,11 @@
                 aria-label="Monitored sites"
                 aria-live="polite"
             >
-                {% for site in config.sites %}
+                {% for section in sections %}
+                {% if !section.name.is_empty() %}<h2>{{ section.name }}</h2>{% endif %}
+                {% for site in section.sites %}
                 {% include "site_card.html" %}
+                {% endfor %}
                 {% endfor %}
             </div>
         </nav>
@@ -227,16 +230,16 @@
                             />
                         </div>
                         <div class="form-group">
-                            <label for="settings-telemetry-endpoint">Legacy telemetry endpoint</label>
+                            <label for="settings-telemetry-endpoint">OTLP metrics endpoint</label>
                             <input
                                 type="url"
                                 id="settings-telemetry-endpoint"
                                 value="{{ config.opentelemetry_endpoint.as_deref().unwrap_or("") }}"
-                                placeholder="https://collector.example.com/ingest"
+                                placeholder="http://localhost:4318/v1/metrics"
                                 autocomplete="off"
                             />
                             <p class="settings-helper-text">
-                                Optional: forward uptime snapshots and site opens as legacy JSON.
+                                Optional: send uptime metrics to the full OTLP/HTTP metrics URL.
                             </p>
                         </div>
                     </section>

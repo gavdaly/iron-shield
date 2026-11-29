@@ -4,7 +4,7 @@ use axum::{
     response::IntoResponse,
 };
 use http_body_util::BodyExt; // For .collect()
-use iron_shield::config::{Clock, Config, Site, DEFAULT_MONITOR_INTERVAL_SECS};
+use iron_shield::config::{Clock, Config, DEFAULT_MONITOR_INTERVAL_SECS};
 use iron_shield::error::IronShieldError;
 use iron_shield::settings::{ConfigUpdate, SiteUpdate};
 use iron_shield::uptime::UptimeState;
@@ -24,16 +24,32 @@ async fn test_config_update_validate_valid() {
         opentelemetry_endpoint: None,
         sites: vec![
             SiteUpdate {
+                launcher_only: false,
+                section: String::new(),
+                pinned: false,
+                order: 0,
+                short_label: None,
+                aliases: vec![],
+                id: "Google".to_string(),
                 name: "Google".to_string(),
                 url: "https://www.google.com".to_string(),
+                probe_url: None,
                 category: "Search".to_string(),
                 tags: vec!["web".to_string()],
                 monitor_interval_secs: DEFAULT_MONITOR_INTERVAL_SECS,
                 disabled: false,
             },
             SiteUpdate {
+                launcher_only: false,
+                section: String::new(),
+                pinned: false,
+                order: 0,
+                short_label: None,
+                aliases: vec![],
+                id: "Rust-lang".to_string(),
                 name: "Rust-lang".to_string(),
                 url: "https://www.rust-lang.org".to_string(),
+                probe_url: None,
                 category: "Programming".to_string(),
                 tags: vec!["dev".to_string(), "oss".to_string()],
                 monitor_interval_secs: DEFAULT_MONITOR_INTERVAL_SECS,
@@ -84,8 +100,16 @@ async fn test_config_update_validate_empty_site_entry_name() {
         clock: "24hour".to_string(),
         opentelemetry_endpoint: None,
         sites: vec![SiteUpdate {
+            launcher_only: false,
+            section: String::new(),
+            pinned: false,
+            order: 0,
+            short_label: None,
+            aliases: vec![],
+            id: String::new(),
             name: String::new(),
             url: "https://www.google.com".to_string(),
+            probe_url: None,
             category: "Search".to_string(),
             tags: vec![],
             monitor_interval_secs: DEFAULT_MONITOR_INTERVAL_SECS,
@@ -107,8 +131,16 @@ async fn test_config_update_validate_empty_site_entry_url() {
         clock: "24hour".to_string(),
         opentelemetry_endpoint: None,
         sites: vec![SiteUpdate {
+            launcher_only: false,
+            section: String::new(),
+            pinned: false,
+            order: 0,
+            short_label: None,
+            aliases: vec![],
+            id: "Google".to_string(),
             name: "Google".to_string(),
             url: String::new(),
+            probe_url: None,
             category: "Search".to_string(),
             tags: vec![],
             monitor_interval_secs: DEFAULT_MONITOR_INTERVAL_SECS,
@@ -130,8 +162,16 @@ async fn test_config_update_validate_invalid_site_entry_url() {
         clock: "24hour".to_string(),
         opentelemetry_endpoint: None,
         sites: vec![SiteUpdate {
+            launcher_only: false,
+            section: String::new(),
+            pinned: false,
+            order: 0,
+            short_label: None,
+            aliases: vec![],
+            id: "Google".to_string(),
             name: "Google".to_string(),
             url: "invalid-url".to_string(),
+            probe_url: None,
             category: "Search".to_string(),
             tags: vec![],
             monitor_interval_secs: DEFAULT_MONITOR_INTERVAL_SECS,
@@ -158,6 +198,7 @@ fn create_test_uptime_state(config_file_path: PathBuf) -> Arc<UptimeState> {
     Arc::new(UptimeState {
         config: Arc::new(RwLock::new(config)), // Use std::sync::RwLock
         history: Arc::new(RwLock::new(std::collections::HashMap::new())),
+        latest_results: std::sync::RwLock::new(std::collections::HashMap::new()),
         config_file_path,
         shutdown_events,
         updates: broadcast::channel(32).0,
@@ -182,12 +223,20 @@ async fn test_save_config_success() {
         clock: "12hour".to_string(),
         opentelemetry_endpoint: None,
         sites: vec![SiteUpdate {
+            launcher_only: false,
+            section: String::new(),
+            pinned: false,
+            order: 0,
+            short_label: None,
+            aliases: vec![],
+            id: String::new(),
             name: "New Site".to_string(),
             url: "https://new.example.com".to_string(),
+            probe_url: Some("http://monitor.example.com/health".into()),
             category: "Test".to_string(),
             tags: vec!["new".to_string()],
             monitor_interval_secs: DEFAULT_MONITOR_INTERVAL_SECS,
-            disabled: false,
+            disabled: true,
         }],
     };
 
@@ -208,23 +257,14 @@ async fn test_save_config_success() {
     // Verify file content
     let file_content = fs::read_to_string(&temp_config_path)
         .expect("Failed to read updated config file in test_save_config_success");
-    let expected_config = Config {
-        site_name: "Updated Site Name".to_string(),
-        clock: Clock::Hour12,
-        opentelemetry_endpoint: None,
-        sites: vec![Site {
-            name: "New Site".to_string(),
-            url: "https://new.example.com".to_string(),
-            category: "Test".to_string(),
-            tags: vec!["new".to_string()],
-            monitor_interval_secs: DEFAULT_MONITOR_INTERVAL_SECS,
-            disabled: false,
-            uptime_percentage: 0.0,
-        }],
-    };
-    let expected_json = json5::to_string(&expected_config)
-        .expect("Failed to serialize expected config to JSON5 in test_save_config_success");
-    assert_eq!(file_content, expected_json);
+    let saved: Config = json5::from_str(&file_content).unwrap();
+    assert!(iron_shield::config::valid_site_id(&saved.sites[0].id));
+    assert_eq!(saved.sites[0].name, "New Site");
+    assert_eq!(
+        saved.sites[0].probe_url.as_deref(),
+        Some("http://monitor.example.com/health")
+    );
+    assert!(saved.sites[0].disabled);
 
     // Verify in-memory config update
     let config_guard = state
@@ -235,6 +275,9 @@ async fn test_save_config_success() {
     assert_eq!(config_guard.clock, Clock::Hour12);
     assert_eq!(config_guard.sites.len(), 1);
     assert_eq!(config_guard.sites[0].name, "New Site");
+    assert_eq!(config_guard.sites[0].id, saved.sites[0].id);
+    assert_eq!(config_guard.sites[0].probe_url, saved.sites[0].probe_url);
+    assert!(config_guard.sites[0].disabled);
 }
 
 #[tokio::test]
@@ -279,4 +322,23 @@ async fn test_save_config_invalid_payload() {
         .read()
         .expect("Failed to acquire config read lock in test_save_config_invalid_payload"); // Removed .await
     assert_eq!(config_guard.site_name, "Initial Site");
+}
+
+#[test]
+fn probe_url_validation_allows_omission_and_rejects_invalid_targets() {
+    let mut payload: ConfigUpdate = serde_json::from_str(
+        r#"{
+        "site_name":"Dashboard", "clock":"none", "sites":[{
+            "name":"Example", "url":"https://example.com", "category":"", "tags":[]
+        }]
+    }"#,
+    )
+    .unwrap();
+    assert!(payload.validate().is_ok());
+    for invalid in ["", "not a url", "ftp://example.com"] {
+        payload.sites[0].probe_url = Some(invalid.into());
+        assert!(payload.validate().is_err(), "{invalid}");
+    }
+    payload.sites[0].probe_url = Some("http://localhost:3000/health".into());
+    assert!(payload.validate().is_ok());
 }

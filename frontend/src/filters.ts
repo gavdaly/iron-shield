@@ -226,7 +226,7 @@ function applyFilters(
   let visibleCount = 0;
 
   cards.forEach((card) => {
-    const cardName = (card.dataset.siteName || card.textContent || "").toLowerCase();
+    const cardName = (card.dataset.search || card.dataset.siteName || card.textContent || "").toLowerCase();
     const cardTags = getCardTags(card);
 
     const matchesQuery =
